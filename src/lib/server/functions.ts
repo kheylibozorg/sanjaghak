@@ -31,7 +31,7 @@ import {
   setScanCursor,
   stats,
 } from "./desk.server";
-import { lockOperator, lockStatus, requireOperator, setOperatorPin, unlockOperator } from "./lock.server";
+import { lockOperator, lockStatus, lockStatusFromRow, requireOperator, setOperatorPin, unlockOperator } from "./lock.server";
 import { bookVenue, getAdapter, venueSymbol } from "@/lib/exchanges/registry";
 import { normalizeLeverageRange } from "@/lib/exchanges/lev-cap";
 import { stringifyLevSizeTiers } from "@/lib/engine/lev-size";
@@ -40,11 +40,12 @@ import { accountFrom, clearUniverseCache, hasLiveKeys, overlayLiveSnapshot, refr
 import { sendTelegramTest } from "./telegram.server";
 
 export const getDesk = createServerFn({ method: "GET" }).handler(async () => {
-  await maybeSeedJournal();
-  const lock = await lockStatus();
-  const settings = publicSettings(await getSettings(), { unlocked: lock.unlocked });
+  const [settingsRow, initialUniverse] = await Promise.all([getSettings(), listUniverse()]);
+  await maybeSeedJournal(settingsRow);
+  const lock = lockStatusFromRow(settingsRow);
+  const settings = publicSettings(settingsRow, { unlocked: lock.unlocked });
   const venue = bookVenue(settings.venue);
-  let universe = await listUniverse();
+  let universe = initialUniverse;
   const bookStale =
     !universe.length ||
     !settings.universeVenue ||
@@ -87,7 +88,7 @@ export const getDesk = createServerFn({ method: "GET" }).handler(async () => {
     listWatchLimitOrders(),
     listRecentLimitOrders(60),
   ]);
-  const live = await overlayLiveSnapshot(settings, openRaw);
+  const live = await overlayLiveSnapshot(settings, openRaw, settingsRow);
   return {
     settings: live.settings,
     lock,

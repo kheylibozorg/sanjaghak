@@ -269,7 +269,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 /** Overlay live venue balance / fill onto the desk payload. Style unchanged. */
 export async function overlayLiveSnapshot<
   T extends { mode: string; venue: string; liveEnabled: boolean; equityUsd: number; availableUsd?: number },
->(settings: T, open: PositionRow[]): Promise<{ settings: T; open: PositionRow[] }> {
+>(settings: T, open: PositionRow[], settingsRow?: SettingsRow | null): Promise<{ settings: T; open: PositionRow[] }> {
   const venue = bookVenue(settings.venue);
   if (settings.mode !== "live" || venue === "paper") {
     if (!open.length) return { settings: attachAvailable(settings, open), open };
@@ -304,25 +304,26 @@ export async function overlayLiveSnapshot<
       open: mapped,
     };
   }
-  const row = await getSettings().catch(() => null);
+  const row = settingsRow ?? (await getSettings().catch(() => null));
   if (!row || !hasLiveKeys(row, venue)) return { settings: attachAvailable(settings, open), open };
   const adapter = getAdapter(venue);
   if (!adapter) return { settings: attachAvailable(settings, open), open };
   const acc = accountFrom(row, venue);
   let next = settings;
-  try {
-    const w = await withTimeout(readVenueWallet(adapter, acc), 5000);
-    if (w) {
-      next = { ...next, equityUsd: w.equity, availableUsd: w.available };
-      await setEquity(w.equity).catch(() => undefined);
-    } else {
-      next = attachAvailable(next, open);
-    }
-  } catch {
+  const [walletSettled, posSettled] = await Promise.allSettled([
+    withTimeout(readVenueWallet(adapter, acc), 5000),
+    withTimeout(adapter.fetchPositions(acc), 5000),
+  ]);
+  const w = walletSettled.status === "fulfilled" ? walletSettled.value : null;
+  if (w) {
+    next = { ...next, equityUsd: w.equity, availableUsd: w.available };
+    await setEquity(w.equity).catch(() => undefined);
+  } else {
     next = attachAvailable(next, open);
   }
   try {
-    const vpos = await withTimeout(adapter.fetchPositions(acc), 5000);
+    if (posSettled.status !== "fulfilled") throw posSettled.reason;
+    const vpos = posSettled.value;
     let currentOpen = open;
     const hasMissingOnDesk = vpos.some(
       (vp) => vp.qty > 0 && vp.entry > 0 && !hasMatchingLiveOpenPosition(vp, currentOpen, venue),

@@ -212,9 +212,42 @@ async function revealSecrets(row: SettingsRow): Promise<SettingsRow> {
   return next;
 }
 
-let __nativeExitColsEnsured = false;
+const __tickHardeningBySql = new WeakMap<object, Promise<void>>();
 
-async function ensureTickHardeningColumns(sql: Awaited<ReturnType<typeof getSql>>) {
+async function runTickHardeningColumns(sql: Awaited<ReturnType<typeof getSql>>) {
+  try {
+    const check = await sql<{
+      has_desk: boolean;
+      has_lim: boolean;
+      has_pos: boolean;
+      idx_def: string | null;
+    }>`
+      select
+        exists (
+          select 1 from information_schema.columns
+          where table_schema = 'public' and table_name = 'desk_settings' and column_name = 'min_tp_pct'
+        ) as has_desk,
+        exists (
+          select 1 from information_schema.columns
+          where table_schema = 'public' and table_name = 'limit_orders' and column_name = 'replace_every_bar'
+        ) as has_lim,
+        exists (
+          select 1 from information_schema.columns
+          where table_schema = 'public' and table_name = 'positions' and column_name = 'realized_tp1_fees'
+        ) as has_pos,
+        (
+          select indexdef from pg_indexes
+          where schemaname = 'public' and indexname = 'limit_orders_dedupe_idx'
+          limit 1
+        ) as idx_def
+    `;
+    const c = check[0];
+    if (c?.has_desk && c?.has_lim && c?.has_pos && c?.idx_def && /\bside\b/i.test(c.idx_def)) {
+      return;
+    }
+  } catch {
+    /* fall through to full DDL ensure */
+  }
   const stmts = [
     "alter table desk_settings add column if not exists scan_cursors text not null default '{}'",
     "alter table desk_settings add column if not exists orphan_fills text not null default '[]'",
@@ -272,27 +305,24 @@ async function ensureTickHardeningColumns(sql: Awaited<ReturnType<typeof getSql>
       /* already present or migrate applies it */
     }
   }
-  if (!__nativeExitColsEnsured) {
-    __nativeExitColsEnsured = true;
+  try {
+    const idxRows = await sql<{ indexdef: string }>`
+      select indexdef from pg_indexes where indexname = 'limit_orders_dedupe_idx'
+    `;
+    const def = idxRows[0]?.indexdef ?? "";
+    if (!def || !/\bside\b/i.test(def)) {
+      await sql.query("drop index if exists limit_orders_dedupe_idx");
+      await sql.query(
+        "create unique index if not exists limit_orders_dedupe_idx on limit_orders (symbol, timeframe, indicator, side, armed_bar_time)",
+      );
+    }
+  } catch {
     try {
-      const idxRows = await sql<{ indexdef: string }>`
-        select indexdef from pg_indexes where indexname = 'limit_orders_dedupe_idx'
-      `;
-      const def = idxRows[0]?.indexdef ?? "";
-      if (!def || !/\bside\b/i.test(def)) {
-        await sql.query("drop index if exists limit_orders_dedupe_idx");
-        await sql.query(
-          "create unique index if not exists limit_orders_dedupe_idx on limit_orders (symbol, timeframe, indicator, side, armed_bar_time)",
-        );
-      }
+      await sql.query(
+        "create unique index if not exists limit_orders_dedupe_idx on limit_orders (symbol, timeframe, indicator, side, armed_bar_time)",
+      );
     } catch {
-      try {
-        await sql.query(
-          "create unique index if not exists limit_orders_dedupe_idx on limit_orders (symbol, timeframe, indicator, side, armed_bar_time)",
-        );
-      } catch {
-        /* ignore */
-      }
+      /* ignore */
     }
   }
   try {
@@ -301,6 +331,18 @@ async function ensureTickHardeningColumns(sql: Awaited<ReturnType<typeof getSql>
   } catch {
     /* no row yet / already mapped */
   }
+}
+
+async function ensureTickHardeningColumns(sql: Awaited<ReturnType<typeof getSql>>) {
+  let pending = __tickHardeningBySql.get(sql);
+  if (!pending) {
+    pending = runTickHardeningColumns(sql).catch((err) => {
+      __tickHardeningBySql.delete(sql);
+      throw err;
+    });
+    __tickHardeningBySql.set(sql, pending);
+  }
+  return pending;
 }
 
 export async function getSettings(): Promise<SettingsRow> {
@@ -1673,11 +1715,14 @@ export async function saveTradeNote(id: number, notes: string) {
   return { ok: true as const, id };
 }
 
-export async function maybeSeedJournal() {
+export async function maybeSeedJournal(existingRow?: SettingsRow) {
+  if (existingRow && num(existingRow.journal_seeded) > 0) {
+    return { ok: true as const, seeded: 0, skipped: true as const };
+  }
   const sql = await getSql();
   const n = await sql<{ n: number }>`select count(*)::int as n from positions`;
   if (num(n[0]?.n) > 0) return { ok: true as const, seeded: 0, skipped: true as const };
-  const row = await getSettings();
+  const row = existingRow ?? (await getSettings());
   if (num(row.journal_seeded) > 0) return { ok: true as const, seeded: 0, skipped: true as const };
   return seedDemoJournal();
 }

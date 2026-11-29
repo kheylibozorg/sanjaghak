@@ -1,7 +1,7 @@
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { deleteCookie, getCookie, getRequestHeader, getRequestProtocol, setCookie } from "@tanstack/react-start/server";
 import { getSql } from "@/lib/db";
-import { getSettings } from "./desk.server";
+import { getSettings, type SettingsRow } from "./desk.server";
 
 const COOKIE = "apex_op";
 const MAX_AGE = 60 * 60 * 24 * 14;
@@ -44,12 +44,16 @@ function writeSessionCookie(session: string) {
   });
 }
 
-export async function lockStatus() {
-  const row = await getSettings();
+export function lockStatusFromRow(row: Pick<SettingsRow, "operator_pin_hash" | "operator_session">) {
   const hasPin = Boolean(row.operator_pin_hash);
   const cookie = getCookie(COOKIE) ?? "";
   const unlocked = Boolean(hasPin && row.operator_session && cookie && cookie === row.operator_session);
   return { hasPin, unlocked };
+}
+
+export async function lockStatus() {
+  const row = await getSettings();
+  return lockStatusFromRow(row);
 }
 
 export async function requireOperator() {
