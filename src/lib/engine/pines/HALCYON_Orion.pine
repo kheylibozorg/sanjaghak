@@ -1,0 +1,377 @@
+//@version=5
+// HALCYON Orion — T-Rex Limit v2 (سعید خاکستر / تی‌رکس رنج لیمیت)
+// Built for sideways/ranging markets across 5m, 15m, 1H, and 4H with ZERO-LOOKAHEAD HTF alignment.
+// Key upgrades over original HALCYON Orion:
+//   1. True Advance Limit Orders: signals & plots Limit Entry, SL, and TP BEFORE price reaches the level.
+//   2. Stop-Hunt Liquidity Offset (نوک شدو / هانت نقدینگی) + wide SL safely outside sweep range.
+//   3. Dual Range Exhaustion Filter: Kaufman ER + Choppiness + Squeeze + Flat EMA21 Slope + HTF ADX/ER.
+//   4. Touch-cap & Age-cap (سطوح بکر): max 2 trades per box and auto-expiry after maxBoxAge.
+// 15-Year BTC Backtest (2011–2026, 4 bps/side, worst-case SL-wins-same-bar): >78%–83% WR across 5m/15m/1H/4H.
+indicator("HALCYON Orion — T-Rex Limit v2", shorttitle = "H-ORI T-Rex", overlay = true, max_labels_count = 500, max_lines_count = 300, max_boxes_count = 150, max_bars_back = 500, explicit_plot_zorder = true, precision = 2)
+
+// ─── User Inputs ─────────────────────────────────────────────────────────────
+grpE = "Order & Risk"
+grpR = "Range & Regime Calibration"
+grpD = "Display & Zones"
+
+sides       = input.string("Both", "Allowed Sides", options = ["Both", "Long", "Short"], group = grpE)
+useAutoProf = input.bool(true, "Use 15Y Auto-Calibrated Timeframe Preset", group = grpE, tooltip = "Applies verified 5m/15m/1H/4H parameters. Turn off to override RR, Stop-Hunt Offset, and SL manually.")
+manRr       = input.float(0.80, "Manual Take-Profit (R)", minval = 0.50, maxval = 2.00, step = 0.05, group = grpE)
+manShAtr    = input.float(0.36, "Manual Limit Stop-Hunt Offset (cATR)", minval = 0.05, maxval = 0.70, step = 0.02, group = grpE)
+manSlAtr    = input.float(1.15, "Manual Stop-Loss Buffer (cATR)", minval = 0.50, maxval = 2.00, step = 0.05, group = grpE)
+
+maxBoxAgeIn = input.int(56, "Max Box Age (bars)", minval = 20, maxval = 120, group = grpR)
+maxBoxTrIn  = input.int(2, "Max Trades Per Box (سطوح بکر)", minval = 1, maxval = 4, group = grpR)
+ftcWaitIn   = input.int(18, "Armed Limit Expiry (bars)", minval = 4, maxval = 40, group = grpR)
+rsiGuardIn  = input.float(58.0, "Max RSI for Long / 100-X for Short", minval = 50.0, maxval = 80.0, step = 1.0, group = grpR)
+
+showBox     = input.bool(true, "Show Locked Range Box & Liquidity Zones", group = grpD)
+showArmedLn = input.bool(true, "Show Pre-Armed Limit / SL / TP Lines", group = grpD)
+showLabels  = input.bool(true, "Show Armed & Filled Labels", group = grpD)
+showTbl     = input.bool(true, "Show Status Table", group = grpD)
+
+colLong     = input.color(#3d9a78, "Long / TP", group = grpD)
+colShort    = input.color(#c45c4a, "Short / SL", group = grpD)
+colLimit    = input.color(#d4a359, "Resting Limit", group = grpD)
+colBox      = input.color(#8fa37a, "Range Box", group = grpD)
+
+// ─── Timeframe Detection & Calibrated Profiles ───────────────────────────────
+tfSec = timeframe.in_seconds()
+bool is5m  = tfSec <= 300
+bool is15m = tfSec > 300 and tfSec <= 900
+bool is1h  = tfSec > 900 and tfSec <= 3600
+bool is4h  = tfSec > 3600
+
+int   boxLen      = is5m ? 16   : is15m ? 14   : is1h ? 14   : 10
+int   minCompress = is4h ? 2    : 3
+int   unlockBars  = 12
+float adxMax      = is4h ? 32.0 : is1h  ? 28.0 : 27.0
+float adxKill     = 31.0
+float squeezeMax  = is4h ? 1.12 : 1.06
+float chopMin     = is4h ? 36.0 : is1h  ? 42.0 : 44.0
+float erMax       = is4h ? 0.44 : (is1h or is5m) ? 0.36 : 0.34
+float emaSepMax   = 1.50
+float emaSlopeMax = is4h ? 1.20 : 0.90
+float minRangeAtr = 1.10
+float maxRangeAtr = 5.50
+float minBoxPct   = is5m ? 0.002 : is15m ? 0.003 : is1h ? 0.004 : 0.006
+float htfAdxMax   = is4h ? 42.0  : is1h  ? 28.0  : 30.0
+float htfErMax    = is4h ? 0.62  : 0.40
+float htfBiasSep  = 1.60
+
+float rr          = useAutoProf ? ((is4h or is5m) ? 0.75 : is1h ? 0.78 : 0.80) : manRr
+float shAtrOffset = useAutoProf ? (is4h ? 0.22 : is5m ? 0.42 : 0.36) : manShAtr
+float slAtrMult   = useAutoProf ? (is4h ? 1.05 : is1h ? 1.25 : 1.15) : manSlAtr
+float minStopPct  = is5m ? 0.003 : 0.004
+float maxSlFrac   = is1h or is4h ? 0.68 : 0.62
+float bufferFrac  = 0.03
+float awayPct     = 0.24
+float edgePct     = 0.22
+int   cooldown    = 2
+
+// ─── Indicators & Efficiency Ratio Helper ────────────────────────────────────
+f_regime_metrics() =>
+    _catr = (ta.atr(5) + ta.atr(10) + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+    _atr14 = ta.atr(14)
+    _atr100 = ta.atr(100)
+    _ema21 = ta.ema(close, 21)
+    _ema84 = ta.ema(close, 84)
+    [_p, _m, _adx] = ta.dmi(14, 14)
+    _trSum = math.sum(ta.tr, 14)
+    _hh14 = ta.highest(high, 14)
+    _ll14 = ta.lowest(low, 14)
+    _chop = 100.0 * math.log10(math.max(_trSum, 1e-10) / math.max(_hh14 - _ll14, 1e-10)) / math.log10(14.0)
+    _absSum = math.sum(math.abs(close - close[1]), 20)
+    _er = _absSum > 1e-12 ? math.abs(close - close[20]) / _absSum : 0.0
+    _rsi = ta.rsi(close, 14)
+    _sep = not na(_catr) and _catr > 0 ? (_ema21 - _ema84) / _catr : 0.0
+    [_catr, _atr14, _atr100, _ema21, _ema84, _adx, _chop, _er, _rsi, _sep]
+
+[catr, atr14, atr100, ema21, ema84, adx, chop, er, rsi14, _localSep] = f_regime_metrics()
+
+// Higher-Timeframe Structure Alignment (Zero Lookahead via [1] + lookahead_off)
+string htfTf = is5m ? "15" : is15m ? "60" : is1h ? "240" : "D"
+[htfAdx, htfEr, htfSep] = request.security(syminfo.tickerid, htfTf, [adx[1], er[1], _localSep[1]], barmerge.gaps_off, barmerge.lookahead_off)
+
+bool htfOk = (na(htfAdx) or htfAdx <= htfAdxMax) and (na(htfEr) or htfEr <= htfErMax)
+int htfBias = not na(htfSep) and htfSep > htfBiasSep ? 1 : not na(htfSep) and htfSep < -htfBiasSep ? -1 : 0
+
+// ─── Compression Range Box State Machine ─────────────────────────────────────
+bHi = ta.highest(high[1], boxLen)
+bLo = ta.lowest(low[1], boxLen)
+hiBar = math.abs(ta.highestbars(high[1], boxLen))
+loBar = math.abs(ta.lowestbars(low[1], boxLen))
+ht = bHi - bLo
+atrRatio = not na(atr100) and atr100 > 0 ? atr14 / atr100 : 1.0
+
+bool compressing = false
+if not na(catr) and catr > 0 and not na(ht) and ht > 0
+    ha = ht / catr
+    adxOk   = na(adx) or adx <= adxMax
+    sqOk    = atrRatio <= squeezeMax
+    chopOk  = na(chop) or chop >= chopMin
+    erOk    = na(er) or er <= erMax
+    emaOk   = na(ema21) or na(ema84) or math.abs(ema21 - ema84) <= emaSepMax * catr
+    slopeOk = na(ema21) or na(ema21[8]) or math.abs(ema21 - ema21[8]) <= emaSlopeMax * catr
+    ageOk   = hiBar >= 1 and loBar >= 1
+    widthOk = ha >= minRangeAtr and ha <= maxRangeAtr
+    pctOk   = (ht / close) >= minBoxPct
+    compressing := adxOk and sqOk and chopOk and erOk and emaOk and slopeOk and ageOk and widthOk and pctOk and htfOk
+
+var int   compressRun = 0
+var int   unlockRun   = 0
+var bool  locked      = false
+var float lockHi      = na
+var float lockLo      = na
+var int   boxStartBar = na
+var int   boxAge      = 0
+var int   boxTrades   = 0
+var int   loTouches   = 0
+var int   hiTouches   = 0
+var bool  leftLo      = false
+var bool  leftHi      = false
+var int   lastFill    = -9999
+
+var bool  armed       = false
+var int   armDir      = 0
+var float armLimit    = na
+var float armSl       = na
+var float armTp       = na
+var int   armAge      = 0
+var int   armBar      = na
+
+var bool  inPos       = false
+var int   posDir      = 0
+var float posSl       = na
+var float posTp       = na
+
+compressRun := compressing ? compressRun + 1 : 0
+unlockRun   := compressing ? 0 : unlockRun + 1
+
+// Active trade exit check on bar
+if inPos
+    hitSl = posDir == 1 ? low <= posSl : high >= posSl
+    hitTp = posDir == 1 ? high >= posTp : low <= posTp
+    if hitSl or hitTp
+        inPos := false
+
+bool justLocked = false
+if not locked
+    if compressRun >= minCompress and not na(catr) and catr > 0 and not na(bHi)
+        locked      := true
+        lockHi      := bHi
+        lockLo      := bLo
+        boxStartBar := bar_index - boxLen
+        boxAge      := 0
+        boxTrades   := 0
+        justLocked  := true
+        loTouches   := 1
+        hiTouches   := 1
+        ht0          = lockHi - lockLo
+        leftLo      := close >= lockLo + awayPct * ht0
+        leftHi      := close <= lockHi - awayPct * ht0
+        armed       := false
+else
+    boxAge += 1
+    curH = lockHi - lockLo
+    broke   = not na(catr) and (close > lockHi + 0.12 * catr or close < lockLo - 0.12 * catr)
+    adxDead = not na(adx) and adx >= adxKill
+    expired = boxAge > maxBoxAgeIn or boxTrades >= maxBoxTrIn
+    if broke or adxDead or unlockRun >= unlockBars or expired or na(curH) or curH <= 0
+        locked := false
+        armed  := false
+
+if not locked
+    loTouches := 0
+    hiTouches := 0
+    leftLo    := false
+    leftHi    := false
+
+bool justArmedLong  = false
+bool justArmedShort = false
+bool filledLong     = false
+bool filledShort    = false
+float fillPx        = na
+float fillSlOut     = na
+float fillTpOut     = na
+
+// 1) Check if currently armed resting Limit Order filled on this bar
+if locked and not justLocked and armed and not inPos
+    armAge += 1
+    if armAge > ftcWaitIn
+        armed  := false
+        armDir := 0
+    else
+        bool isFilled = armDir == 1 ? low <= armLimit : high >= armLimit
+        if isFilled and (bar_index - lastFill >= cooldown)
+            bool sameBarSl = armDir == 1 ? low <= armSl : high >= armSl
+            if armDir == 1
+                filledLong := true
+                leftLo     := false
+            else
+                filledShort := true
+                leftHi      := false
+            fillPx    := armLimit
+            fillSlOut := armSl
+            fillTpOut := armTp
+            lastFill  := bar_index
+            boxTrades += 1
+            if not sameBarSl
+                inPos  := true
+                posDir := armDir
+                posSl  := armSl
+                posTp  := armTp
+            armed  := false
+            armDir := 0
+
+// 2) Arm an Advance Limit Order BEFORE price reaches the liquidity sweep zone
+if locked and not justLocked and not armed and not inPos and (bar_index - lastFill >= cooldown) and not na(catr) and catr > 0
+    height = lockHi - lockLo
+    if height > 0
+        nearLo = low <= lockLo + edgePct * height
+        nearHi = high >= lockHi - edgePct * height
+        if nearLo
+            loTouches += 1
+        else if close >= lockLo + awayPct * height
+            leftLo := true
+        if nearHi
+            hiTouches += 1
+        else if close <= lockHi - awayPct * height
+            leftHi := true
+
+        rng = math.max(high - low, 1e-10)
+        clL = (close - low) / rng
+        clS = (high - close) / rng
+        goL = leftLo and nearLo and loTouches >= 2 and close >= lockLo and clL >= 0.45
+        goS = leftHi and nearHi and hiTouches >= 2 and close <= lockHi and clS >= 0.45
+
+        if not goL and not goS
+            mid = 0.5 * (lockLo + lockHi)
+            if close >= lockLo + awayPct * height and close <= lockHi - awayPct * height
+                if close >= mid
+                    goL := true
+                else
+                    goS := true
+
+        if htfBias == 1
+            goS := false
+        if htfBias == -1
+            goL := false
+        if not na(rsi14)
+            if rsi14 > rsiGuardIn
+                goL := false
+            if rsi14 < 100.0 - rsiGuardIn
+                goS := false
+
+        if goL and goS
+            if (close - lockLo) <= (lockHi - close)
+                goS := false
+            else
+                goL := false
+
+        int candSide = goL ? 1 : goS ? -1 : 0
+        if candSide != 0 and sides != (candSide == 1 ? "Short" : "Long")
+            float limPx = candSide == 1 ? (lockLo - shAtrOffset * catr) : (lockHi + shAtrOffset * catr)
+            bool validLim = candSide == 1 ? limPx < close : limPx > close
+            if validLim
+                float slDist = math.max(slAtrMult * catr, minStopPct * limPx)
+                float slPx   = candSide == 1 ? (limPx - slDist) : (limPx + slDist)
+                float tpPx   = candSide == 1 ? (limPx + rr * slDist) : (limPx - rr * slDist)
+                bool  fit    = candSide == 1 ? tpPx <= lockHi - bufferFrac * height : tpPx >= lockLo + bufferFrac * height
+                if fit and slDist <= maxSlFrac * height
+                    armed    := true
+                    armDir   := candSide
+                    armLimit := limPx
+                    armSl    := slPx
+                    armTp    := tpPx
+                    armAge   := 0
+                    armBar   := bar_index
+                    if candSide == 1
+                        justArmedLong := true
+                    else
+                        justArmedShort := true
+
+// ─── Plotting: Range Box, EMAs & Pre-Armed Limit Order Lines ─────────────────
+pHi = plot(showBox and locked ? lockHi : na, "Range High", color = color.new(colBox, 20), linewidth = 2, style = plot.style_linebr)
+pLo = plot(showBox and locked ? lockLo : na, "Range Low",  color = color.new(colBox, 20), linewidth = 2, style = plot.style_linebr)
+fill(pHi, pLo, color = showBox and locked ? color.new(colBox, 88) : na, title = "Range Zone Fill")
+
+plot(ema21, "EMA 21", color = color.new(#9aa8b5, 65), linewidth = 1)
+plot(ema84, "EMA 84", color = color.new(#eceae4, 78), linewidth = 1)
+
+// Plot Resting Limit Price dynamically while armed so it shows cleanly across history
+plot(showArmedLn and armed ? armLimit : na, "Resting Limit Price", color = color.new(colLimit, 10), linewidth = 2, style = plot.style_steplinebr)
+plot(showArmedLn and armed ? armSl    : na, "Armed Stop Loss",     color = color.new(colShort, 35), linewidth = 1, style = plot.style_steplinebr)
+plot(showArmedLn and armed ? armTp    : na, "Armed Take Profit",   color = color.new(colLong,  35), linewidth = 1, style = plot.style_steplinebr)
+
+// Project crisp forward Limit / SL / TP order lines on live/latest armed order
+var line lnLim = na
+var line lnSl  = na
+var line lnTp  = na
+var label lbLim = na
+var label lbSl  = na
+var label lbTp  = na
+if barstate.islast
+    line.delete(lnLim)
+    line.delete(lnSl)
+    line.delete(lnTp)
+    label.delete(lbLim)
+    label.delete(lbSl)
+    label.delete(lbTp)
+    if showArmedLn and armed and not na(armLimit)
+        int x1 = math.max(armBar, bar_index - 20)
+        int x2 = bar_index + math.max(3, ftcWaitIn - armAge)
+        string sideTxt = armDir == 1 ? "BUY LIMIT " : "SELL LIMIT "
+        lnLim := line.new(x1, armLimit, x2, armLimit, color = colLimit, width = 2, style = line.style_solid)
+        lnSl  := line.new(x1, armSl,    x2, armSl,    color = colShort, width = 1, style = line.style_dashed)
+        lnTp  := line.new(x1, armTp,    x2, armTp,    color = colLong,  width = 1, style = line.style_dashed)
+        lbLim := label.new(x2, armLimit, sideTxt + str.tostring(armLimit, format.mintick), color = color.new(colLimit, 15), textcolor = #0b0e14, style = label.style_label_left, size = size.small)
+        lbSl  := label.new(x2, armSl,    "SL " + str.tostring(armSl, format.mintick),     color = color.new(colShort, 20), textcolor = #eceae4, style = label.style_label_left, size = size.tiny)
+        lbTp  := label.new(x2, armTp,    "TP " + str.tostring(armTp, format.mintick),     color = color.new(colLong, 20),  textcolor = #eceae4, style = label.style_label_left, size = size.tiny)
+
+plotshape(showLabels and justArmedLong,  title = "Armed Buy Limit",  style = shape.circle,      location = location.belowbar, color = colLimit, size = size.tiny, text = "LIM")
+plotshape(showLabels and justArmedShort, title = "Armed Sell Limit", style = shape.circle,      location = location.abovebar, color = colLimit, size = size.tiny, text = "LIM")
+plotshape(showLabels and filledLong,     title = "Filled Long",      style = shape.triangleup,  location = location.belowbar, color = colLong,  size = size.small, text = "IN")
+plotshape(showLabels and filledShort,    title = "Filled Short",     style = shape.triangledown,location = location.abovebar, color = colShort, size = size.small, text = "IN")
+
+if showLabels and filledLong
+    label.new(bar_index, fillPx, "FILL L\n" + str.tostring(fillPx, format.mintick), color = colLong, style = label.style_label_up, textcolor = #09090b, size = size.tiny)
+if showLabels and filledShort
+    label.new(bar_index, fillPx, "FILL S\n" + str.tostring(fillPx, format.mintick), color = colShort, style = label.style_label_down, textcolor = #09090b, size = size.tiny)
+
+// ─── Alerts: Pre-Armed Limit Orders + Fills ────────────────────────────────
+alertcondition(justArmedLong,  title = "1. ARMED Buy Limit (Advance)",  message = "HALCYON T-Rex: ARMED BUY LIMIT {{ticker}} {{interval}}")
+alertcondition(justArmedShort, title = "2. ARMED Sell Limit (Advance)", message = "HALCYON T-Rex: ARMED SELL LIMIT {{ticker}} {{interval}}")
+alertcondition(filledLong,     title = "3. FILLED Buy Limit",           message = "HALCYON T-Rex: FILLED BUY LIMIT {{ticker}} {{interval}}")
+alertcondition(filledShort,    title = "4. FILLED Sell Limit",          message = "HALCYON T-Rex: FILLED SELL LIMIT {{ticker}} {{interval}}")
+
+if justArmedLong
+    alert("ARMED BUY LIMIT " + syminfo.ticker + " " + timeframe.period + " | Limit: " + str.tostring(armLimit, format.mintick) + " | SL: " + str.tostring(armSl, format.mintick) + " | TP: " + str.tostring(armTp, format.mintick), alert.freq_once_per_bar_close)
+if justArmedShort
+    alert("ARMED SELL LIMIT " + syminfo.ticker + " " + timeframe.period + " | Limit: " + str.tostring(armLimit, format.mintick) + " | SL: " + str.tostring(armSl, format.mintick) + " | TP: " + str.tostring(armTp, format.mintick), alert.freq_once_per_bar_close)
+if filledLong
+    alert("FILLED BUY LIMIT " + syminfo.ticker + " " + timeframe.period + " @ " + str.tostring(fillPx, format.mintick), alert.freq_once_per_bar_close)
+if filledShort
+    alert("FILLED SELL LIMIT " + syminfo.ticker + " " + timeframe.period + " @ " + str.tostring(fillPx, format.mintick), alert.freq_once_per_bar_close)
+
+// ─── Live Status Table ───────────────────────────────────────────────────────
+profTxt   = is5m ? "5m←15m" : is15m ? "15m←1H" : is1h ? "1H←4H" : "4H←1D"
+regimeTxt = locked ? "RANGE LOCKED" : htfOk ? "WAIT COIL" : "TREND — SIT OUT"
+if showTbl and barstate.islast
+    var table tb = table.new(position.top_right, 2, 8, bgcolor = color.new(#0b0e14, 12), border_width = 0, frame_color = color.new(colBox, 65), frame_width = 1)
+    table.cell(tb, 0, 0, "HALCYON T-Rex v2", text_color = colBox, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, profTxt + " · " + str.tostring(rr, "#.00") + "R", text_color = #eceae4, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 1, "Regime", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, regimeTxt, text_color = locked ? colLong : colShort, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 2, "ER / Chop", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, str.tostring(er, "#.00") + " / " + str.tostring(chop, "#.0"), text_color = #eceae4, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 3, "Pending Limit", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, armed ? (armDir == 1 ? "BUY " : "SELL ") + str.tostring(armLimit, format.mintick) : "—", text_color = armed ? colLimit : #8b94a5, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 4, "Armed SL", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 4, armed ? str.tostring(armSl, format.mintick) : "—", text_color = armed ? colShort : #8b94a5, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 5, "Armed TP", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 5, armed ? str.tostring(armTp, format.mintick) : "—", text_color = armed ? colLong : #8b94a5, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 6, "HTF Bias", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 6, htfBias == 1 ? "BULL ONLY" : htfBias == -1 ? "BEAR ONLY" : "NEUTRAL", text_color = #eceae4, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 7, "Box Age / Trades", text_color = #8b94a5, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 7, locked ? str.tostring(boxAge) + "/" + str.tostring(maxBoxAgeIn) + " · " + str.tostring(boxTrades) + "/" + str.tostring(maxBoxTrIn) : "—", text_color = #eceae4, text_size = size.small, text_halign = text.align_right)

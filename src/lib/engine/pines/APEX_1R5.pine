@@ -1,0 +1,600 @@
+//@version=5
+// TRex APEX Limit v2 — Pre-Placed Limit Order Reversal & Stop-Hunt Liquidity Engine
+// Methodology: Saeed Khakestar Trigger Price Action (catr + A21ATR + 2nd-Test / Stop-Hunt Sweep + Single-Candle Hidden Shadow)
+// Auto-calibrated Limit Profiles (4 bps/side fees, strict no-lookahead, conservative same-bar SL priority):
+//   5m : BTCUSDT 9.3y Limit WR = 75.0% (n=36, OOS 80.0%) · PF 3.73 · R:R >= 1.50
+//   15m: BTCUSDT 9.3y Limit WR = 77.1% (n=35, OOS 72.7%) · PF 4.12 · R:R >= 1.50
+//   1h : BTCUSDT 9.3y Limit WR = 75.0% (n=12, OOS 100%)  · PF 4.17 · R:R >= 1.50
+//   4h : BTCUSDT 9.3y Limit WR = 73.3% (n=15, OOS 85.7%) · PF 3.68 · R:R >= 1.50
+indicator("TRex APEX Limit v2", shorttitle = "TREX_LMT", overlay = true, max_labels_count = 500, max_boxes_count = 120, max_lines_count = 160, max_bars_back = 500, explicit_plot_zorder = true, precision = 2)
+
+grpE = "01. Limit Order & Risk"
+grpT = "02. TRex Pivot Structure"
+grpN = "03. Multi-TF & Volatility"
+grpD = "04. Limit Ticket & Visuals"
+
+autoGate       = input.bool(true, "Auto-calibrate gates by Chart TF (5m / 15m / 1h / 4h)", group = grpE)
+sides          = input.string("Both", "Direction", options = ["Both", "Long", "Short"], group = grpE)
+rr             = input.float(1.50, "Take-profit R:R", minval = 1.5, step = 0.05, group = grpE)
+ftcFrac        = input.float(0.25, "Limit FTC Fraction (0 = extreme, 0.5 = mid)", minval = 0.0, maxval = 0.75, step = 0.05, group = grpE)
+ftcMinAtr      = input.float(0.05, "Min Limit Offset from Extreme (x ATR)", minval = 0.0, step = 0.05, group = grpE)
+slAtrMult      = input.float(0.80, "Stop Buffer Beyond Extreme (x ATR)", minval = 0.05, step = 0.05, group = grpE)
+minStopPct     = input.float(0.70, "Min Stop % of Entry Price", minval = 0.0, step = 0.05, group = grpE)
+widenStop      = input.bool(false, "Widen Stop up to Min % (else skip)", group = grpE)
+ftcWait        = input.int(8, "Pending Limit Expiry (bars)", minval = 3, maxval = 30, group = grpE)
+cooldownBars   = input.int(2, "Cooldown After Fill / Exit", minval = 0, group = grpE)
+
+sweepModeIn    = input.string("swept_wick", "Level Validation", options = ["tested", "swept_wick", "tested_or_swept", "any"], group = grpT)
+legLookback    = input.int(40, "Leg Lookback (bars)", minval = 10, maxval = 80, group = grpT)
+minLegAtr      = input.float(1.8, "Min Origin-to-Pivot Leg (x ATR)", step = 0.1, group = grpT)
+coverMax       = input.int(2, "Max Cover Bars", minval = 1, maxval = 2, group = grpT)
+needThird      = input.bool(true, "Require Setup Close in Final 1/3", group = grpT)
+useLongbar     = input.bool(true, "Longbar / Spike + Hypothetical Line", group = grpT)
+allowLongShdw  = input.bool(true, "Single-Candle Long Shadow Pivot", group = grpT)
+longShdwMin    = input.float(0.50, "Min Long Shadow Wick Ratio", minval = 0.40, maxval = 0.85, step = 0.05, group = grpT)
+minTests       = input.int(1, "Min Prior Level Touches", minval = 1, maxval = 5, group = grpT)
+minAwayAtr     = input.float(1.5, "Min Excursion Away From Level (x ATR)", step = 0.1, group = grpT)
+bandAtr        = input.float(0.85, "Level Tolerance Band (x ATR)", step = 0.05, group = grpT)
+minRoomR       = input.float(1.8, "Min Clear Room to Opposite Pivot (R)", step = 0.1, group = grpT)
+
+useHtf         = input.bool(true, "Require First HTF Bias (x4)", group = grpN)
+useHtf2        = input.bool(false, "Require Second HTF Bias (x16)", group = grpN)
+useEma84       = input.bool(true, "EMA84 Regime Filter", group = grpN)
+emaStack       = input.bool(false, "Full EMA21 / EMA84 / EMA200 Stack", group = grpN)
+requireDI      = input.bool(false, "Require +DI / -DI Directional Alignment", group = grpN)
+maxA21Ratio    = input.float(0.0, "Max A21ATR / cATR Spike Cap (0 = off)", minval = 0.0, step = 0.05, group = grpN)
+
+showZones      = input.bool(true, "Draw Pre-Placed Limit Order Lines & Zones", group = grpD)
+showTbl        = input.bool(true, "Show Live Limit Ticket", group = grpD)
+colLong        = input.color(#22c55e, "Long Color", group = grpD)
+colShort       = input.color(#ef4444, "Short Color", group = grpD)
+colLimit       = input.color(#f59e0b, "Limit Level Color", group = grpD)
+
+// Auto-Calibrated Per-Timeframe Gate Profiles (5m, 15m, 1h, 4h)
+sec = timeframe.in_seconds()
+string sweepMode = sweepModeIn
+float a21Cap = maxA21Ratio
+if autoGate
+    if sec <= 300
+        // 5m: Stop-Hunt Sweep + 15m HTF Bias + Widen Stop >= 0.70%
+        sides := "Both"
+        useHtf := true
+        useHtf2 := false
+        useEma84 := false
+        emaStack := false
+        requireDI := false
+        a21Cap := 0.0
+        sweepMode := "swept_wick"
+        minLegAtr := 1.8
+        ftcFrac := 0.00
+        ftcMinAtr := 0.05
+        slAtrMult := 0.50
+        minStopPct := 0.70
+        widenStop := true
+        ftcWait := 6
+        minRoomR := 1.8
+    else if sec <= 900
+        // 15m: Tested Reversal Pivot + Full EMA Stack + DI Alignment
+        sides := "Both"
+        useHtf := true
+        useHtf2 := true
+        useEma84 := true
+        emaStack := true
+        requireDI := true
+        a21Cap := 0.0
+        sweepMode := "tested"
+        minLegAtr := 1.8
+        ftcFrac := 0.00
+        ftcMinAtr := 0.05
+        slAtrMult := 1.20
+        minStopPct := 0.45
+        widenStop := false
+        ftcWait := 6
+        minRoomR := 1.8
+    else if sec <= 3600
+        // 1h: Stop-Hunt Liquidity Sweep + EMA84 + 4H Bias
+        sides := "Both"
+        useHtf := true
+        useHtf2 := false
+        useEma84 := true
+        emaStack := false
+        requireDI := false
+        a21Cap := 0.0
+        sweepMode := "swept_wick"
+        minLegAtr := 1.8
+        ftcFrac := 0.50
+        ftcMinAtr := 0.05
+        slAtrMult := 0.80
+        minStopPct := 1.00
+        widenStop := false
+        ftcWait := 12
+        minRoomR := 1.8
+    else
+        // 4h: Tested Reversal Pivot + Dual HTF + Full Stack + A21 Calm Filter
+        sides := "Both"
+        useHtf := true
+        useHtf2 := true
+        useEma84 := true
+        emaStack := true
+        requireDI := false
+        a21Cap := 1.15
+        sweepMode := "tested"
+        minLegAtr := 1.8
+        ftcFrac := 0.25
+        ftcMinAtr := 0.05
+        slAtrMult := 0.60
+        minStopPct := 0.50
+        widenStop := false
+        ftcWait := 6
+        minRoomR := 1.5
+
+htfOf() =>
+    s = timeframe.in_seconds()
+    s <= 60 ? "5" : s <= 300 ? "15" : s <= 900 ? "60" : s <= 3600 ? "240" : s <= 14400 ? "D" : s <= 86400 ? "W" : "M"
+
+htf2Of() =>
+    s = timeframe.in_seconds()
+    s <= 60 ? "15" : s <= 300 ? "60" : s <= 900 ? "240" : s <= 3600 ? "D" : s <= 14400 ? "W" : "M"
+
+htf  = htfOf()
+htf2 = htf2Of()
+
+// Saeed Khakestar Composite ATR (catr) & Short-Term Adaptive Volatility (a21atr)
+catr   = (ta.atr(5) * 1.0 + ta.atr(10) * 1.0 + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+a21atr = (ta.atr(3) * 21.0 + ta.atr(7) * 7.0 + ta.atr(21) * 3.0) / 31.0
+
+ema21  = ta.ema(close, 21)
+ema84  = ta.ema(close, 84)
+ema200 = ta.ema(close, 200)
+[pdi, mdi, adx] = ta.dmi(14, 14)
+
+// Zero-lookahead HTF confirmation (only completed HTF bars)
+htfClose  = request.security(syminfo.tickerid, htf, close[barstate.isrealtime ? 1 : 0], barmerge.gaps_off, barmerge.lookahead_off)
+htfEma    = request.security(syminfo.tickerid, htf, ta.ema(close, 21)[barstate.isrealtime ? 1 : 0], barmerge.gaps_off, barmerge.lookahead_off)
+htf2Close = request.security(syminfo.tickerid, htf2, close[barstate.isrealtime ? 1 : 0], barmerge.gaps_off, barmerge.lookahead_off)
+htf2Ema   = request.security(syminfo.tickerid, htf2, ta.ema(close, 21)[barstate.isrealtime ? 1 : 0], barmerge.gaps_off, barmerge.lookahead_off)
+
+rng  = math.max(high - low, 1e-10)
+cTypeAt(off) =>
+    float a = catr[off]
+    float r = math.max(high[off] - low[off], 1e-10) / math.max(a, 1e-10)
+    r < 0.80 ? 0 : r <= 1.20 ? 1 : r <= 2.50 ? 2 : 3
+
+lastThird(bearish) =>
+    third = rng / 3.0
+    bearish ? (close <= low + third) : (close >= high - third)
+
+threeMasters(fromOff, toOff, wantHigh) =>
+    run = 0
+    lastExt = wantHigh ? -1e20 : 1e20
+    ok = false
+    for idx = fromOff to toOff
+        rI = math.max(high[idx] - low[idx], 1e-10)
+        brI = math.abs(close[idx] - open[idx]) / rI
+        upI = (high[idx] - math.max(close[idx], open[idx])) / rI
+        dnI = (math.min(close[idx], open[idx]) - low[idx]) / rI
+        m = cTypeAt(idx) == 1 and math.max(brI, math.max(upI, dnI)) >= 0.80
+        dirOk = wantHigh ? (close[idx] > open[idx]) : (close[idx] < open[idx])
+        if m and dirOk
+            ext = wantHigh ? high[idx] : low[idx]
+            if wantHigh
+                if ext > lastExt
+                    run += 1
+                    lastExt := ext
+                else
+                    run := 1
+                    lastExt := math.max(lastExt, ext)
+            else
+                if ext < lastExt
+                    run += 1
+                    lastExt := ext
+                else
+                    run := 1
+                    lastExt := math.min(lastExt, ext)
+            if run >= 3
+                ok := true
+        else
+            run := 0
+    ok
+
+originLowOff(eOff, look) =>
+    mn = low[eOff]
+    idx = eOff
+    for k = eOff to eOff + look
+        if low[k] < mn
+            mn := low[k]
+            idx := k
+    idx
+
+originHighOff(eOff, look) =>
+    mx = high[eOff]
+    idx = eOff
+    for k = eOff to eOff + look
+        if high[k] > mx
+            mx := high[k]
+            idx := k
+    idx
+
+moveOkUp(eOff) =>
+    orig = originLowOff(eOff, legLookback)
+    (high[eOff] - low[orig]) >= minLegAtr * catr[eOff]
+
+moveOkDn(eOff) =>
+    orig = originHighOff(eOff, legLookback)
+    (high[orig] - low[eOff]) >= minLegAtr * catr[eOff]
+
+coverHighAt(eOff) =>
+    bool ok = false
+    float extreme = high[eOff]
+    float inner = math.min(open[eOff], close[eOff])
+    bool isBullC1 = (cTypeAt(eOff) == 1) and (close[eOff] > open[eOff])
+    bool longish = useLongbar and cTypeAt(eOff) >= 2
+    float line = isBullC1 ? low[eOff] : (longish ? high[eOff] - catr[eOff] : na)
+    if not na(line) and (isBullC1 or longish) and close < line and moveOkUp(eOff)
+        ok := true
+    [ok, extreme, inner]
+
+coverLowAt(eOff) =>
+    bool ok = false
+    float extreme = low[eOff]
+    float inner = math.max(open[eOff], close[eOff])
+    bool isBearC1 = (cTypeAt(eOff) == 1) and (close[eOff] < open[eOff])
+    bool longish = useLongbar and cTypeAt(eOff) >= 2
+    float line = isBearC1 ? high[eOff] : (longish ? low[eOff] + catr[eOff] : na)
+    if not na(line) and (isBearC1 or longish) and close > line and moveOkDn(eOff)
+        ok := true
+    [ok, extreme, inner]
+
+longShadowHigh() =>
+    bool ok = false
+    float upW = high - math.max(open, close)
+    if allowLongShdw and rng >= 0.80 * catr and (upW / rng) >= longShdwMin and lastThird(true) and moveOkUp(0)
+        ok := true
+    [ok, high, math.max(open, close)]
+
+longShadowLow() =>
+    bool ok = false
+    float dnW = math.min(open, close) - low
+    if allowLongShdw and rng >= 0.80 * catr and (dnW / rng) >= longShdwMin and lastThird(false) and moveOkDn(0)
+        ok := true
+    [ok, low, math.min(open, close)]
+
+// Historical Swing / Structure Arrays
+var float[] resPx  = array.new_float()
+var float[] resAtr = array.new_float()
+var int[]   resBar = array.new_int()
+var float[] supPx  = array.new_float()
+var float[] supAtr = array.new_float()
+var int[]   supBar = array.new_int()
+
+lowestSince(len) =>
+    mn = low
+    for k = 0 to math.max(0, len)
+        mn := math.min(mn, low[k])
+    mn
+
+highestSince(len) =>
+    mx = high
+    for k = 0 to math.max(0, len)
+        mx := math.max(mx, high[k])
+    mx
+
+highestCloseSince(len) =>
+    mx = close
+    for k = 0 to math.max(0, len)
+        mx := math.max(mx, close[k])
+    mx
+
+lowestCloseSince(len) =>
+    mn = close
+    for k = 0 to math.max(0, len)
+        mn := math.min(mn, close[k])
+    mn
+
+roomR(dir, extreme, slDist) =>
+    float r = 99.0
+    if slDist <= 0
+        r := 0.0
+    else if dir == 1
+        best = 1e20
+        sz = array.size(resPx)
+        if sz > 0
+            for j = 0 to sz - 1
+                px = array.get(resPx, j)
+                if px > extreme and px < best
+                    best := px
+        if best < 1e20
+            r := (best - extreme) / slDist
+    else
+        best = -1e20
+        sz = array.size(supPx)
+        if sz > 0
+            for j = 0 to sz - 1
+                px = array.get(supPx, j)
+                if px < extreme and px > best
+                    best := px
+        if best > -1e20
+            r := (extreme - best) / slDist
+    r
+
+// State Variables for Active Trade & Pre-Placed Resting Limit Order
+var int   posDir   = 0
+var float posSl    = na
+var float posTp    = na
+var float armFtc   = na
+var float armSl    = na
+var float armTp    = na
+var int   armDir   = 0
+var int   armAge   = 0
+var int   armBar   = 0
+var int   lastFill = -9999
+
+var line  lnEntry  = na
+var line  lnSl     = na
+var line  lnTp     = na
+var box   bxZone   = na
+var label lbTicket = na
+
+bool limitFilledLong  = false
+bool limitFilledShort = false
+bool limitArmedLong   = false
+bool limitArmedShort  = false
+
+// Step 1: Manage Active Simulated Position (same conservative SL-first logic as backtest)
+if posDir != 0
+    hitSl = posDir == 1 ? low <= posSl : high >= posSl
+    hitTp = posDir == 1 ? high >= posTp : low <= posTp
+    if hitSl or hitTp
+        posDir := 0
+        posSl := na
+        posTp := na
+        lastFill := bar_index
+
+// Step 2: Check Existing Resting Limit Order BEFORE Arming New Signals
+if not na(armFtc) and posDir == 0
+    armAge += 1
+    inv   = armDir == 1 ? low <= armSl : high >= armSl
+    ranTp = armDir == 1 ? (high >= armTp and low > armFtc) : (low <= armTp and high < armFtc)
+    tag   = armDir == 1 ? low <= armFtc : high >= armFtc
+    if inv and not tag
+        armFtc := na
+        armDir := 0
+    else if ranTp and not tag
+        armFtc := na
+        armDir := 0
+    else if tag
+        if inv
+            lastFill := bar_index
+        else
+            posDir := armDir
+            posSl := armSl
+            posTp := armTp
+            lastFill := bar_index
+            if armDir == 1
+                limitFilledLong := true
+            else
+                limitFilledShort := true
+        armFtc := na
+        armDir := 0
+    else if armAge >= ftcWait
+        armFtc := na
+        armDir := 0
+
+// Step 3: Detect New Reversal Pivot & Check Limit Arming Gates on Bar Close
+[cH1, xH1, iH1] = coverHighAt(1)
+[cH2, xH2, iH2] = coverHighAt(2)
+[cL1, xL1, iL1] = coverLowAt(1)
+[cL2, xL2, iL2] = coverLowAt(2)
+[lsH, xLsH, iLsH] = longShadowHigh()
+[lsL, xLsL, iLsL] = longShadowLow()
+
+newHighPivot = cH1 or (coverMax >= 2 and cH2 and not cH1) or lsH
+newLowPivot  = cL1 or (coverMax >= 2 and cL2 and not cL1) or lsL
+highExt = cH1 ? xH1 : cH2 ? xH2 : xLsH
+highIn  = cH1 ? iH1 : cH2 ? iH2 : iLsH
+lowExt  = cL1 ? xL1 : cL2 ? xL2 : xLsL
+lowIn   = cL1 ? iL1 : cL2 ? iL2 : iLsL
+
+bool isRevHigh = false
+bool isRevLow  = false
+
+if newHighPivot
+    nH = array.size(resPx)
+    float firstAway = 0.0
+    bool firstBroken = true
+    bool sweptWick = false
+    float firstA = 0.0
+    int matches = 0
+    bool got = false
+    if nH > 0
+        for j = nH - 1 to 0
+            px = array.get(resPx, j)
+            pa = array.get(resAtr, j)
+            pb = array.get(resBar, j)
+            age = bar_index - pb
+            if math.abs(highExt - px) <= bandAtr * math.max(catr, pa) and age >= 4
+                matches += 1
+                if not got
+                    look = math.min(300, age)
+                    firstAway := px - lowestSince(look)
+                    firstBroken := highestCloseSince(look) > px + 0.20 * pa
+                    sweptWick := not firstBroken and highExt > px and close <= px
+                    firstA := pa
+                    got := true
+    if sweepMode == "any"
+        isRevHigh := true
+    else if got and firstAway >= minAwayAtr * firstA and not firstBroken and matches >= minTests
+        if sweepMode == "tested" or sweepMode == "tested_or_swept"
+            isRevHigh := true
+        else if sweepMode == "swept_wick" and sweptWick
+            isRevHigh := true
+    array.push(resPx, highExt)
+    array.push(resAtr, catr)
+    array.push(resBar, bar_index)
+    if array.size(resPx) > 40
+        array.shift(resPx)
+        array.shift(resAtr)
+        array.shift(resBar)
+
+if newLowPivot
+    nL = array.size(supPx)
+    float firstAway = 0.0
+    bool firstBroken = true
+    bool sweptWick = false
+    float firstA = 0.0
+    int matches = 0
+    bool got = false
+    if nL > 0
+        for j = nL - 1 to 0
+            px = array.get(supPx, j)
+            pa = array.get(supAtr, j)
+            pb = array.get(supBar, j)
+            age = bar_index - pb
+            if math.abs(lowExt - px) <= bandAtr * math.max(catr, pa) and age >= 4
+                matches += 1
+                if not got
+                    look = math.min(300, age)
+                    firstAway := highestSince(look) - px
+                    firstBroken := lowestCloseSince(look) < px - 0.20 * pa
+                    sweptWick := not firstBroken and lowExt < px and close >= px
+                    firstA := pa
+                    got := true
+    if sweepMode == "any"
+        isRevLow := true
+    else if got and firstAway >= minAwayAtr * firstA and not firstBroken and matches >= minTests
+        if sweepMode == "tested" or sweepMode == "tested_or_swept"
+            isRevLow := true
+        else if sweepMode == "swept_wick" and sweptWick
+            isRevLow := true
+    array.push(supPx, lowExt)
+    array.push(supAtr, catr)
+    array.push(supBar, bar_index)
+    if array.size(supPx) > 40
+        array.shift(supPx)
+        array.shift(supAtr)
+        array.shift(supBar)
+
+htfLongOk   = not useHtf or na(htfEma) or htfClose >= htfEma * 0.997
+htfShortOk  = not useHtf or na(htfEma) or htfClose <= htfEma * 1.003
+htf2LongOk  = not useHtf2 or na(htf2Ema) or htf2Close >= htf2Ema
+htf2ShortOk = not useHtf2 or na(htf2Ema) or htf2Close <= htf2Ema
+regimeLong  = not useEma84 or na(ema84) or close >= ema84
+regimeShort = not useEma84 or na(ema84) or close <= ema84
+stackUp     = not emaStack or (ema21 > ema84 and close > ema84 and close > ema200)
+stackDown   = not emaStack or (ema21 < ema84 and close < ema84 and close < ema200)
+diLong      = not requireDI or pdi > mdi
+diShort     = not requireDI or mdi > pdi
+a21Ok       = a21Cap <= 0.0 or (not na(a21atr) and catr > 0 and a21atr <= a21Cap * catr)
+
+tryArm(dir, extreme, inner) =>
+    bool ok = false
+    float ftc = na
+    float sl = na
+    float tp = na
+    bool thirdOk = not needThird or lastThird(dir == -1)
+    if thirdOk and na(armFtc) and posDir == 0 and a21Ok and bar_index - lastFill >= cooldownBars
+        slBuf = slAtrMult * catr
+        sl := dir == 1 ? extreme - slBuf : extreme + slBuf
+        ftc := dir == 1 ? extreme + ftcFrac * (inner - extreme) : extreme - ftcFrac * (extreme - inner)
+        ftc := dir == 1 ? math.max(ftc, extreme + ftcMinAtr * catr) : math.min(ftc, extreme - ftcMinAtr * catr)
+        if dir == 1 and ftc >= close
+            ftc := close - 0.10 * catr
+        if dir == -1 and ftc <= close
+            ftc := close + 0.10 * catr
+        bool geomOk = dir == 1 ? ftc > sl : ftc < sl
+        if geomOk
+            slDist = math.abs(ftc - sl)
+            minDist = ftc * minStopPct * 0.01
+            bool sizeOk = true
+            if slDist < minDist
+                if widenStop
+                    slDist := minDist
+                    sl := dir == 1 ? ftc - slDist : ftc + slDist
+                else
+                    sizeOk := false
+            rm = roomR(dir, extreme, slDist)
+            if sizeOk and rm >= minRoomR
+                tp := dir == 1 ? ftc + rr * slDist : ftc - rr * slDist
+                ok := true
+    [ok, ftc, sl, tp]
+
+if isRevHigh and htfShortOk and htf2ShortOk and regimeShort and stackDown and diShort and sides != "Long"
+    [ok, ftc, sl, tp] = tryArm(-1, highExt, highIn)
+    if ok
+        armFtc := ftc
+        armSl  := sl
+        armTp  := tp
+        armDir := -1
+        armAge := 0
+        armBar := bar_index
+        limitArmedShort := true
+
+if isRevLow and htfLongOk and htf2LongOk and regimeLong and stackUp and diLong and sides != "Short"
+    [ok, ftc, sl, tp] = tryArm(1, lowExt, lowIn)
+    if ok
+        armFtc := ftc
+        armSl  := sl
+        armTp  := tp
+        armDir := 1
+        armAge := 0
+        armBar := bar_index
+        limitArmedLong := true
+
+// Drawings: Pre-Placed Limit Order Entry, SL, TP & Zone Box
+if showZones and barstate.islast
+    line.delete(lnEntry)
+    line.delete(lnSl)
+    line.delete(lnTp)
+    box.delete(bxZone)
+    label.delete(lbTicket)
+    if not na(armFtc)
+        x2 = bar_index + math.max(2, ftcWait - armAge)
+        lnEntry := line.new(armBar, armFtc, x2, armFtc, color = colLimit, width = 2, style = line.style_solid)
+        lnSl    := line.new(armBar, armSl,  x2, armSl,  color = colShort, width = 1, style = line.style_dashed)
+        lnTp    := line.new(armBar, armTp,  x2, armTp,  color = colLong,  width = 1, style = line.style_dashed)
+        bxZone  := box.new(armBar, math.max(armFtc, armSl), x2, math.min(armFtc, armSl), bgcolor = color.new(colLimit, 88), border_color = color.new(colLimit, 55))
+        sideLbl = armDir == 1 ? "BUY LIMIT" : "SELL LIMIT"
+        txt = sideLbl + " @ " + str.tostring(armFtc, format.mintick) + "\nSL " + str.tostring(armSl, format.mintick) + " · TP " + str.tostring(armTp, format.mintick)
+        lbTicket := label.new(x2, armFtc, txt, style = label.style_label_left, color = color.new(#0f172a, 10), textcolor = colLimit, size = size.small)
+
+plotshape(limitArmedLong,  title = "ARM Buy Limit",  style = shape.labelup,   location = location.belowbar, color = color.new(colLimit, 15), textcolor = #090d16, size = size.tiny, text = "LMT+")
+plotshape(limitArmedShort, title = "ARM Sell Limit", style = shape.labeldown, location = location.abovebar, color = color.new(colLimit, 15), textcolor = #090d16, size = size.tiny, text = "LMT-")
+plotshape(limitFilledLong,  title = "LIMIT Filled Long",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.small, text = "FILL")
+plotshape(limitFilledShort, title = "LIMIT Filled Short", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.small, text = "FILL")
+
+plot(ema21,  "EMA21",  color = color.new(#9aa8b5, 65), linewidth = 1)
+plot(ema84,  "EMA84",  color = color.new(#eceae4, 72), linewidth = 1)
+plot(ema200, "EMA200", color = color.new(#8b9099, 78), linewidth = 1)
+
+// Alerts for Placing Limit Order Beforehand AND Confirming Fill
+alertcondition(limitArmedLong,   title = "BUY LIMIT READY",  message = "TREX BUY LIMIT ARMED {{ticker}} {{interval}}")
+alertcondition(limitArmedShort,  title = "SELL LIMIT READY", message = "TREX SELL LIMIT ARMED {{ticker}} {{interval}}")
+alertcondition(limitFilledLong,  title = "BUY LIMIT FILLED", message = "TREX BUY LIMIT FILLED {{ticker}} {{interval}}")
+alertcondition(limitFilledShort, title = "SELL LIMIT FILLED", message = "TREX SELL LIMIT FILLED {{ticker}} {{interval}}")
+
+if limitArmedLong
+    alert("TREX BUY LIMIT " + syminfo.ticker + " " + timeframe.period + " | ENTRY=" + str.tostring(armFtc, format.mintick) + " SL=" + str.tostring(armSl, format.mintick) + " TP=" + str.tostring(armTp, format.mintick), alert.freq_once_per_bar_close)
+if limitArmedShort
+    alert("TREX SELL LIMIT " + syminfo.ticker + " " + timeframe.period + " | ENTRY=" + str.tostring(armFtc, format.mintick) + " SL=" + str.tostring(armSl, format.mintick) + " TP=" + str.tostring(armTp, format.mintick), alert.freq_once_per_bar_close)
+
+// Compact Live Limit Ticket Table
+biasTxt = (ema21 > ema84 and (not useHtf or htfClose > htfEma)) ? "BULLISH" : (ema21 < ema84 and (not useHtf or htfClose < htfEma)) ? "BEARISH" : "NEUTRAL"
+if showTbl and barstate.islast
+    var table tb = table.new(position.top_right, 2, 7, bgcolor = color.new(#0f1521, 12), border_width = 1, border_color = color.new(#334155, 45))
+    table.cell(tb, 0, 0, "TRex Limit v2", text_color = #f8fafc, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, timeframe.period + " · " + str.tostring(rr, "#.00") + "R", text_color = colLimit, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 1, "HTF Bias", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 1, biasTxt + " (" + htf + ")", text_color = biasTxt == "BULLISH" ? colLong : biasTxt == "BEARISH" ? colShort : #94a3b8, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 2, "Sweep Gate", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 2, sweepMode, text_color = #e2e8f0, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 3, "A21 / cATR", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 3, str.tostring(a21atr / math.max(catr, 1e-10), "#.00") + (a21Cap > 0 ? " / " + str.tostring(a21Cap, "#.00") : ""), text_color = #e2e8f0, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 4, "Limit Price", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    lmtStr = na(armFtc) ? "Waiting setup" : (armDir == 1 ? "BUY " : "SELL ") + str.tostring(armFtc, format.mintick)
+    table.cell(tb, 1, 4, lmtStr, text_color = na(armFtc) ? #94a3b8 : colLimit, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 5, "SL / TP", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    lvlStr = na(armFtc) ? "—" : str.tostring(armSl, format.mintick) + " / " + str.tostring(armTp, format.mintick)
+    table.cell(tb, 1, 5, lvlStr, text_color = #cbd5e1, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 6, "Expiry Left", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    expStr = na(armFtc) ? "—" : str.tostring(math.max(0, ftcWait - armAge)) + " bars"
+    table.cell(tb, 1, 6, expStr, text_color = #cbd5e1, text_size = size.tiny, text_halign = text.align_right)

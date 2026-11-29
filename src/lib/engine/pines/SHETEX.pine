@@ -1,0 +1,582 @@
+//@version=5
+// TREX Pro Multi-TF (v3 High-WinRate) — Mechanical Price-Action Indicator (5m / 15m / 1h / 4h)
+// Built strictly from Saeed Khakestar's TREX Price Action methodology:
+// 1) Weighted customATR (5/10/21/66/132/264 ÷ 20) + dead-chop volatility hygiene
+// 2) Master / Longbar Hypothetical Line + Exception Pivots (Self-Covering & Pinbar)
+// 3) Reversal (2nd/3rd test), Flip FTR Pullbacks (1st/2nd test), & Stop-Hunt 2B Sweep
+// 4) Strict 4x Fractal MTF Alignment (Pattern + Structure) enforced on ALL setups incl. FLIP + Anti-Overextension cap
+// 5) Deep FTC Core Entry (16-20% depth) + SL-ATR Risk Cap + Unobstructed Room-to-Run (2.0R-3.5R) + Free-Risk BE
+indicator("TREX Pro Multi-TF [v3]", overlay = true, max_labels_count = 400, max_lines_count = 300, max_boxes_count = 200, max_bars_back = 500, explicit_plot_zorder = true)
+
+// ─── Inputs ────────────────────────────────────────────────────────────────────
+grpPiv = "1. Pivot & Exception Rules"
+autoTfPreset  = input.bool(true,  "Auto-adapt all V3 presets for 5m / 15m / 1h / 4h", group = grpPiv)
+legLookbackIn = input.int(36,     "Leg lookback (manual)", minval = 10, maxval = 80, group = grpPiv)
+minLegAtrIn   = input.float(2.4,  "Min leg × cATR (3 × 80% = 2.4)", step = 0.1, group = grpPiv)
+coverMax      = input.int(2,      "Max cover bars", minval = 1, maxval = 2, group = grpPiv)
+needThird     = input.bool(true,  "Require final-third cover close", group = grpPiv)
+useLongbar    = input.bool(true,  "Longbar / Spike hypothetical line", group = grpPiv)
+useExceptions = input.bool(true,  "Exception pivots (Self-Cover / Pinbar)", group = grpPiv)
+
+grpStr = "2. Structure, Flip & Liquidity"
+useFlipFtr    = input.bool(true,  "Trade Flip Levels (broken S/R -> FTR pullback)", group = grpStr)
+useStopHunt2B = input.bool(true,  "Allow Stop-Hunt 2B sweeps (auto-off on 5m)", group = grpStr)
+maxTouches    = input.int(3,      "Max reversal touches per zone (TREX <= 3)", minval = 2, maxval = 5, group = grpStr)
+maxFlipTouchIn= input.int(2,      "Max Flip/FTR touches (manual)", minval = 1, maxval = 3, group = grpStr)
+
+grpExe = "3. Deep FTC Entry, Risk Cap & R:R Targets"
+slAtrMultIn   = input.float(0.45, "Stop buffer × cATR (manual)", step = 0.01, group = grpExe)
+maxSlAtrIn    = input.float(1.50, "Max SL distance × cATR (manual)", step = 0.05, group = grpExe)
+ftcDepthIn    = input.float(0.20, "Deep FTC depth fraction (manual)", step = 0.02, minval = 0.10, maxval = 0.50, group = grpExe)
+ftcMinOffIn   = input.float(0.15, "Min FTC offset × cATR (manual)", step = 0.01, group = grpExe)
+tp1RIn        = input.float(1.00, "TP1 / Free-Risk BE Trigger (manual)", step = 0.05, group = grpExe)
+tp2RIn        = input.float(2.00, "TP2 Target R-multiple (manual)", step = 0.1, group = grpExe)
+ftcWait       = input.int(8,      "FTC limit wait (bars)", minval = 3, maxval = 30, group = grpExe)
+minRoomRIn    = input.float(2.0,  "Min unbroken Room-to-Run at arm (manual)", step = 0.1, group = grpExe)
+cooldownBarsIn= input.int(4,      "Cooldown after fill (manual)", minval = 0, group = grpExe)
+
+grpMtf = "4. Strict 4x Fractal MTF & Overextension Filter"
+useMtfFilter  = input.bool(true,  "Strict Pattern + Structure MTF bias (incl. FLIP)", group = grpMtf)
+maxPatDistIn  = input.float(1.7,  "Max Pattern TF distance from EMA21 × ATR (manual)", step = 0.1, group = grpMtf)
+minVolPctIn   = input.float(0.0,  "Min cATR / Close % filter (manual)", step = 0.01, group = grpMtf)
+
+grpVis = "5. Visuals & Trade Tracker"
+showLevels    = input.bool(true,  "Draw active SL / BE / TP2 lines & FTC box", group = grpVis)
+showStats     = input.bool(true,  "Show live backtest table on chart", group = grpVis)
+colLong       = input.color(#10b981, "Long",  group = grpVis)
+colShort      = input.color(#ef4444, "Short", group = grpVis)
+colFlip       = input.color(#38bdf8, "Flip / FTR Accent", group = grpVis)
+
+// ─── Timeframe-Adaptive Presets (5m / 15m / 1h / 4h) ──────────────────────────
+sec = timeframe.in_seconds()
+is5m  = sec <= 300
+is15m = sec > 300 and sec <= 900
+is1h  = sec > 900 and sec <= 3600
+
+legLookback  = autoTfPreset ? (is5m ? 32 : is15m ? 34 : 36) : legLookbackIn
+minLegAtr    = autoTfPreset ? 2.4 : minLegAtrIn
+slAtrMult    = autoTfPreset ? (is5m ? 0.48 : is15m ? 0.42 : is1h ? 0.42 : 0.45) : slAtrMultIn
+maxSlAtr     = autoTfPreset ? (is5m ? 0.85 : is15m ? 0.80 : is1h ? 0.85 : 1.50) : maxSlAtrIn
+ftcDepth     = autoTfPreset ? (is5m or is15m or is1h ? 0.16 : 0.20) : ftcDepthIn
+ftcMinOff    = autoTfPreset ? (is5m or is15m or is1h ? 0.12 : 0.15) : ftcMinOffIn
+tp1R         = autoTfPreset ? (is5m ? 0.85 : 1.00) : tp1RIn
+tp2R         = autoTfPreset ? (is5m ? 1.60 : is15m ? 1.80 : 2.00) : tp2RIn
+minRoomR     = autoTfPreset ? (is5m or is15m ? 3.5 : is1h ? 2.6 : 2.0) : minRoomRIn
+maxFlipTouch = autoTfPreset ? (is5m ? 1 : 2) : maxFlipTouchIn
+allow2B      = autoTfPreset ? (not is5m and useStopHunt2B) : useStopHunt2B
+maxPatDist21 = autoTfPreset ? (is5m or is15m ? 1.5 : is1h ? 1.7 : 99.0) : maxPatDistIn
+minVolPct    = autoTfPreset ? (is5m ? 0.15 : is15m ? 0.22 : 0.0) : minVolPctIn
+cooldownBars = autoTfPreset ? (is5m ? 5 : 4) : cooldownBarsIn
+
+// ─── Weighted customATR (TREX PDF Exact Weights: 1+1+2+3+5+8 = 20) ───────────
+calcCatr() =>
+    (ta.atr(5) * 1.0 + ta.atr(10) * 1.0 + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+
+catr = calcCatr()
+
+rng    = math.max(high - low, 1e-10)
+body   = math.abs(close - open)
+upSh   = high - math.max(close, open)
+dnSh   = math.min(close, open) - low
+br     = body / rng
+mainSh = math.max(upSh, dnSh)
+
+cTypeAt(off) =>
+    float a = math.max(catr[off], 1e-10)
+    float r = math.max(high[off] - low[off], 1e-10) / a
+    r < 0.80 ? 0 : r <= 1.20 ? 1 : r <= 2.50 ? 2 : 3
+
+lastThird(bearish) =>
+    third = rng / 3.0
+    bearish ? (close <= low + third) : (close >= high - third)
+
+threeMasters(fromOff, toOff, wantHigh) =>
+    run = 0
+    lastExt = wantHigh ? -1e20 : 1e20
+    ok = false
+    for i = fromOff to toOff
+        rI  = math.max(high[i] - low[i], 1e-10)
+        bI  = math.abs(close[i] - open[i]) / rI
+        mSh = math.max(high[i] - math.max(close[i], open[i]), math.min(close[i], open[i]) - low[i]) / rI
+        m   = cTypeAt(i) == 1 and (bI >= 0.80 or mSh >= 0.80)
+        dirOk = wantHigh ? (close[i] > open[i]) : (close[i] < open[i])
+        if m and dirOk
+            ext = wantHigh ? high[i] : low[i]
+            if wantHigh
+                if ext > lastExt
+                    run += 1
+                    lastExt := ext
+                else
+                    run := 1
+                    lastExt := math.max(lastExt, ext)
+            else
+                if ext < lastExt
+                    run += 1
+                    lastExt := ext
+                else
+                    run := 1
+                    lastExt := math.min(lastExt, ext)
+            if run >= 3
+                ok := true
+        else
+            run := 0
+    ok
+
+originLowOff(eOff, look) =>
+    mn = low[eOff]
+    idx = eOff
+    for i = eOff to eOff + look
+        if low[i] < mn
+            mn := low[i]
+            idx := i
+    idx
+
+originHighOff(eOff, look) =>
+    mx = high[eOff]
+    idx = eOff
+    for i = eOff to eOff + look
+        if high[i] > mx
+            mx := high[i]
+            idx := i
+    idx
+
+moveOkUp(eOff) =>
+    orig = originLowOff(eOff, legLookback)
+    threeMasters(orig, eOff, true) or ((high[eOff] - low[orig]) >= minLegAtr * catr[eOff])
+
+moveOkDn(eOff) =>
+    orig = originHighOff(eOff, legLookback)
+    threeMasters(orig, eOff, false) or ((high[orig] - low[eOff]) >= minLegAtr * catr[eOff])
+
+coverHighAt(eOff) =>
+    bool ok = false
+    float extreme = math.max(high[eOff], high)
+    float inner = math.min(open[eOff], close[eOff])
+    bool bar1Clear = eOff == 1 or high[1] <= high[eOff]
+    rngE = math.max(high[eOff] - low[eOff], 1e-10)
+    upE  = high[eOff] - math.max(close[eOff], open[eOff])
+    dnE  = math.min(close[eOff], open[eOff]) - low[eOff]
+    bool master = (cTypeAt(eOff) == 1) and (close[eOff] > open[eOff]) and ((math.abs(close[eOff] - open[eOff]) / rngE >= 0.80) or (math.max(upE, dnE) / rngE >= 0.80))
+    bool longish = useLongbar and cTypeAt(eOff) >= 2
+    float line = master ? low[eOff] : (longish ? high[eOff] - catr[eOff] : na)
+    if bar1Clear and not na(line) and (master or longish) and moveOkUp(eOff)
+        if close < line and (not needThird or lastThird(true))
+            ok := true
+    [ok, extreme, inner]
+
+coverLowAt(eOff) =>
+    bool ok = false
+    float extreme = math.min(low[eOff], low)
+    float inner = math.max(open[eOff], close[eOff])
+    bool bar1Clear = eOff == 1 or low[1] >= low[eOff]
+    rngE = math.max(high[eOff] - low[eOff], 1e-10)
+    upE  = high[eOff] - math.max(close[eOff], open[eOff])
+    dnE  = math.min(close[eOff], open[eOff]) - low[eOff]
+    bool master = (cTypeAt(eOff) == 1) and (close[eOff] < open[eOff]) and ((math.abs(close[eOff] - open[eOff]) / rngE >= 0.80) or (math.max(upE, dnE) / rngE >= 0.80))
+    bool longish = useLongbar and cTypeAt(eOff) >= 2
+    float line = master ? high[eOff] : (longish ? low[eOff] + catr[eOff] : na)
+    if bar1Clear and not na(line) and (master or longish) and moveOkDn(eOff)
+        if close > line and (not needThird or lastThird(false))
+            ok := true
+    [ok, extreme, inner]
+
+[cH1, xH1, iH1] = coverHighAt(1)
+[cH2, xH2, iH2] = coverHighAt(2)
+[cL1, xL1, iL1] = coverLowAt(1)
+[cL2, xL2, iL2] = coverLowAt(2)
+
+newHighPivot = cH1 or (coverMax >= 2 and cH2 and not cH1)
+newLowPivot  = cL1 or (coverMax >= 2 and cL2 and not cL1)
+highExt = cH1 ? xH1 : xH2
+highIn  = cH1 ? iH1 : iH2
+lowExt  = cL1 ? xL1 : xL2
+lowIn   = cL1 ? iL1 : iL2
+highIsExc = false
+lowIsExc  = false
+
+// Exception Pivots (Self-Covering & Pinbar/Long-Shadow confirmed on bar 0)
+if useExceptions and not newHighPivot and bar_index > legLookback + 5
+    pRng  = math.max(high[1] - low[1], 1e-10)
+    pUp   = high[1] - math.max(open[1], close[1])
+    pDn   = math.min(open[1], close[1]) - low[1]
+    isPin = pRng >= 1.1 * catr[1] and pUp >= 0.60 * pRng and pDn <= 0.14 * pRng and close[1] <= low[1] + pRng * 0.35
+    isSC  = pRng >= 0.9 * catr[1] and (high[1] - open[1]) >= 0.45 * catr[1] and close[1] < open[1] and close[1] <= low[1] + pRng * 0.34
+    if (isPin or isSC) and moveOkUp(1) and high <= high[1] and close < close[1] and close < open
+        newHighPivot := true
+        highExt := high[1]
+        highIn  := math.max(open[1], close[1])
+        highIsExc := true
+
+if useExceptions and not newLowPivot and bar_index > legLookback + 5
+    pRng  = math.max(high[1] - low[1], 1e-10)
+    pUp   = high[1] - math.max(open[1], close[1])
+    pDn   = math.min(open[1], close[1]) - low[1]
+    isPin = pRng >= 1.1 * catr[1] and pDn >= 0.60 * pRng and pUp <= 0.14 * pRng and close[1] >= high[1] - pRng * 0.35
+    isSC  = pRng >= 0.9 * catr[1] and (open[1] - low[1]) >= 0.45 * catr[1] and close[1] > open[1] and close[1] >= high[1] - pRng * 0.34
+    if (isPin or isSC) and moveOkDn(1) and low >= low[1] and close > close[1] and close > open
+        newLowPivot := true
+        lowExt := low[1]
+        lowIn  := math.min(open[1], close[1])
+        lowIsExc := true
+
+if newHighPivot and newLowPivot
+    if (highExt - highIn) >= (lowIn - lowExt)
+        newLowPivot := false
+    else
+        newHighPivot := false
+
+// ─── Active Zone Arrays with Lifecycle (Broken / Touches / Flip) ──────────────
+var float[] resPx     = array.new_float()
+var float[] resAtr    = array.new_float()
+var int[]   resBar    = array.new_int()
+var int[]   resTouch  = array.new_int()
+var bool[]  resBroken = array.new_bool()
+var bool[]  resFlip   = array.new_bool()
+
+var float[] supPx     = array.new_float()
+var float[] supAtr    = array.new_float()
+var int[]   supBar    = array.new_int()
+var int[]   supTouch  = array.new_int()
+var bool[]  supBroken = array.new_bool()
+var bool[]  supFlip   = array.new_bool()
+
+// Clean Breakout (CO) -> Flip Levels
+if useFlipFtr and barstate.isconfirmed
+    rSz = array.size(resPx)
+    if rSz > 0
+        for j = 0 to rSz - 1
+            if not array.get(resBroken, j)
+                px = array.get(resPx, j)
+                a  = array.get(resAtr, j)
+                if close > px + 0.35 * math.max(catr, a) and close > open
+                    array.set(resBroken, j, true)
+                    array.push(supPx, px)
+                    array.push(supAtr, math.max(catr, a))
+                    array.push(supBar, bar_index)
+                    array.push(supTouch, 0)
+                    array.push(supBroken, false)
+                    array.push(supFlip, true)
+    sSz = array.size(supPx)
+    if sSz > 0
+        for j = 0 to sSz - 1
+            if not array.get(supBroken, j)
+                px = array.get(supPx, j)
+                a  = array.get(supAtr, j)
+                if close < px - 0.35 * math.max(catr, a) and close < open
+                    array.set(supBroken, j, true)
+                    array.push(resPx, px)
+                    array.push(resAtr, math.max(catr, a))
+                    array.push(resBar, bar_index)
+                    array.push(resTouch, 0)
+                    array.push(resBroken, false)
+                    array.push(resFlip, true)
+
+lowestSince(len) =>
+    mn = low
+    for k = 0 to math.max(0, len)
+        mn := math.min(mn, low[k])
+    mn
+
+highestSince(len) =>
+    mx = high
+    for k = 0 to math.max(0, len)
+        mx := math.max(mx, high[k])
+    mx
+
+highestCloseSince(len) =>
+    mx = close
+    for k = 0 to math.max(0, len)
+        mx := math.max(mx, close[k])
+    mx
+
+lowestCloseSince(len) =>
+    mn = close
+    for k = 0 to math.max(0, len)
+        mn := math.min(mn, close[k])
+    mn
+
+string shortSetup = ""
+string longSetup  = ""
+
+if newHighPivot
+    int matchIdx = -1
+    int nR = array.size(resPx)
+    if nR > 0
+        for i = nR - 1 to 0
+            if not array.get(resBroken, i)
+                px = array.get(resPx, i)
+                a  = array.get(resAtr, i)
+                b  = array.get(resBar, i)
+                if math.abs(highExt - px) <= 0.75 * math.max(catr, a) and bar_index - b >= 4
+                    matchIdx := i
+                    break
+    if matchIdx >= 0
+        px = array.get(resPx, matchIdx)
+        a  = array.get(resAtr, matchIdx)
+        b  = array.get(resBar, matchIdx)
+        tc = array.get(resTouch, matchIdx)
+        fl = array.get(resFlip, matchIdx)
+        look = math.min(300, bar_index - b)
+        away = px - lowestSince(look)
+        broken = highestCloseSince(look) > px + 0.30 * a
+        swept2B = allow2B and highExt > px and highExt <= px + 0.45 * a and close <= px + 0.10 * a
+        limT = fl ? maxFlipTouch : maxTouches
+        if away >= 1.0 * a and tc < limT and (not broken or swept2B)
+            shortSetup := fl ? "FLIP" : swept2B ? "2B" : highIsExc ? "EXC" : "REV"
+        array.set(resTouch, matchIdx, tc + 1)
+        array.set(resBar, matchIdx, bar_index)
+        if swept2B and highExt > px
+            array.set(resPx, matchIdx, highExt)
+    else
+        array.push(resPx, highExt)
+        array.push(resAtr, catr)
+        array.push(resBar, bar_index)
+        array.push(resTouch, 1)
+        array.push(resBroken, false)
+        array.push(resFlip, false)
+    if array.size(resPx) > 55
+        array.shift(resPx), array.shift(resAtr), array.shift(resBar), array.shift(resTouch), array.shift(resBroken), array.shift(resFlip)
+
+if newLowPivot
+    int matchIdx = -1
+    int nS = array.size(supPx)
+    if nS > 0
+        for i = nS - 1 to 0
+            if not array.get(supBroken, i)
+                px = array.get(supPx, i)
+                a  = array.get(supAtr, i)
+                b  = array.get(supBar, i)
+                if math.abs(lowExt - px) <= 0.75 * math.max(catr, a) and bar_index - b >= 4
+                    matchIdx := i
+                    break
+    if matchIdx >= 0
+        px = array.get(supPx, matchIdx)
+        a  = array.get(supAtr, matchIdx)
+        b  = array.get(supBar, matchIdx)
+        tc = array.get(supTouch, matchIdx)
+        fl = array.get(supFlip, matchIdx)
+        look = math.min(300, bar_index - b)
+        away = highestSince(look) - px
+        broken = lowestCloseSince(look) < px - 0.30 * a
+        swept2B = allow2B and lowExt < px and lowExt >= px - 0.45 * a and close >= px - 0.10 * a
+        limT = fl ? maxFlipTouch : maxTouches
+        if away >= 1.0 * a and tc < limT and (not broken or swept2B)
+            longSetup := fl ? "FLIP" : swept2B ? "2B" : lowIsExc ? "EXC" : "REV"
+        array.set(supTouch, matchIdx, tc + 1)
+        array.set(supBar, matchIdx, bar_index)
+        if swept2B and lowExt < px
+            array.set(supPx, matchIdx, lowExt)
+    else
+        array.push(supPx, lowExt)
+        array.push(supAtr, catr)
+        array.push(supBar, bar_index)
+        array.push(supTouch, 1)
+        array.push(supBroken, false)
+        array.push(supFlip, false)
+    if array.size(supPx) > 55
+        array.shift(supPx), array.shift(supAtr), array.shift(supBar), array.shift(supTouch), array.shift(supBroken), array.shift(supFlip)
+
+// ─── Room-to-Run against UNBROKEN opposing zones only ─────────────────────────
+roomR(dir, extreme, slDist) =>
+    float r = 99.0
+    if slDist <= 0
+        r := 0.0
+    else if dir == 1
+        best = 1e20
+        sz = array.size(resPx)
+        if sz > 0
+            for i = 0 to sz - 1
+                if not array.get(resBroken, i)
+                    px = array.get(resPx, i)
+                    if px > extreme and px < best
+                        best := px
+        if best < 1e20
+            r := (best - extreme) / slDist
+    else
+        best = -1e20
+        sz = array.size(supPx)
+        if sz > 0
+            for i = 0 to sz - 1
+                if not array.get(supBroken, i)
+                    px = array.get(supPx, i)
+                    if px < extreme and px > best
+                        best := px
+        if best > -1e20
+            r := (extreme - best) / slDist
+    r
+
+// ─── True 4x Fractal MTF Hierarchy + Anti-Overextension Filter ────────────────
+patTfOf() =>
+    p = timeframe.period
+    p == "1" or p == "3" ? "5" : p == "5" ? "15" : p == "15" or p == "30" ? "60" : p == "60" or p == "120" ? "240" : p == "240" or p == "180" or p == "360" ? "D" : p == "D" ? "W" : "M"
+
+strTfOf() =>
+    p = timeframe.period
+    p == "1" or p == "3" ? "15" : p == "5" ? "60" : p == "15" or p == "30" ? "240" : p == "60" or p == "120" ? "D" : p == "240" or p == "180" or p == "360" ? "W" : "M"
+
+[patClose, patEma21, patEma50, patCatr] = request.security(syminfo.tickerid, patTfOf(), [close, ta.ema(close, 21), ta.ema(close, 50), calcCatr()], barmerge.gaps_off, barmerge.lookahead_off)
+[strClose, strEma50]                    = request.security(syminfo.tickerid, strTfOf(), [close, ta.ema(close, 50)], barmerge.gaps_off, barmerge.lookahead_off)
+
+patBull = na(patEma50) or (patClose >= patEma50 and (na(patEma21) or patEma21 >= patEma50))
+patBear = na(patEma50) or (patClose <= patEma50 and (na(patEma21) or patEma21 <= patEma50))
+strBull = na(strEma50) or strClose >= strEma50
+strBear = na(strEma50) or strClose <= strEma50
+
+mtfLongOk  = not useMtfFilter or (patBull and strBull)
+mtfShortOk = not useMtfFilter or (patBear and strBear)
+
+patExtLongOk  = maxPatDist21 >= 50 or na(patEma21) or na(patCatr) or patCatr <= 0 or ((patClose - patEma21) / patCatr) <= maxPatDist21
+patExtShortOk = maxPatDist21 >= 50 or na(patEma21) or na(patCatr) or patCatr <= 0 or ((patEma21 - patClose) / patCatr) <= maxPatDist21
+volOk         = minVolPct <= 0 or ((catr / close) * 100.0) >= minVolPct
+
+// ─── Arming & Active Trade Tracker (Deep FTC / SL / BE / TP2) ─────────────────
+var float  armFtc   = na
+var float  armSl    = na
+var int    armDir   = 0
+var int    armAge   = 0
+var string armTag   = ""
+var int    lastFill = -9999
+
+var int    trDir     = 0
+var float  trEntry   = na
+var float  trSl      = na
+var float  trInitSl  = na
+var float  trTp1     = na
+var float  trTp2     = na
+var bool   trBeMoved = false
+var int    trWins    = 0
+var int    trLosses  = 0
+var int    trBeCount = 0
+var float  trNetR    = 0.0
+
+bool hitBeEvent  = false
+bool hitTp2Event = false
+bool hitSlEvent  = false
+
+if trDir != 0
+    bool slHit  = trDir == 1 ? low <= trSl : high >= trSl
+    bool tp2Hit = trDir == 1 ? high >= trTp2 : low <= trTp2
+    bool tp1Hit = not trBeMoved and tp1R > 0 and (trDir == 1 ? high >= trTp1 : low <= trTp1)
+    if slHit
+        if trBeMoved
+            trBeCount += 1
+        else
+            trLosses += 1
+            trNetR   -= 1.0
+        hitSlEvent := not trBeMoved
+        trDir := 0
+    else if tp2Hit
+        trWins += 1
+        trNetR += tp2R
+        hitTp2Event := true
+        trDir := 0
+    else if tp1Hit
+        trBeMoved := true
+        trSl := trDir == 1 ? trEntry + 0.05 * math.abs(trEntry - trInitSl) : trEntry - 0.05 * math.abs(trEntry - trInitSl)
+        hitBeEvent := true
+
+arm(dir, extreme, inner) =>
+    slBuf = slAtrMult * catr
+    sl = dir == 1 ? extreme - slBuf : extreme + slBuf
+    ftc = extreme + ftcDepth * (inner - extreme)
+    ftc := dir == 1 ? math.max(ftc, extreme + ftcMinOff * catr) : math.min(ftc, extreme - ftcMinOff * catr)
+    slDist = math.abs(ftc - sl)
+    rm = roomR(dir, extreme, slDist)
+    slCapOk = slDist > 0.15 * catr and (maxSlAtr <= 0 or slDist <= maxSlAtr * catr)
+    ok = volOk and slCapOk and rm >= minRoomR and bar_index - lastFill >= cooldownBars
+    [ok, ftc, sl]
+
+if shortSetup != "" and mtfShortOk and patExtShortOk
+    [ok, ftc, sl] = arm(-1, highExt, highIn)
+    if ok
+        armFtc := ftc
+        armSl  := sl
+        armDir := -1
+        armAge := 0
+        armTag := shortSetup
+
+if longSetup != "" and mtfLongOk and patExtLongOk
+    [ok, ftc, sl] = arm(1, lowExt, lowIn)
+    if ok
+        armFtc := ftc
+        armSl  := sl
+        armDir := 1
+        armAge := 0
+        armTag := longSetup
+
+bool longFill  = false
+bool shortFill = false
+string fillTag = ""
+
+if not na(armFtc)
+    armAge += 1
+    invalidated = armDir == 1 ? low <= armSl : high >= armSl
+    tagged      = armDir == 1 ? low <= armFtc : high >= armFtc
+    if invalidated
+        armFtc := na
+        armDir := 0
+    else if tagged
+        slD = math.abs(armFtc - armSl)
+        rmAfter = roomR(armDir, armFtc, slD)
+        minRmAfter = math.max(1.5, minRoomR * 0.70)
+        if trDir == 0 and slD > 0.15 * catr and rmAfter >= minRmAfter
+            longFill  := armDir == 1
+            shortFill := armDir == -1
+            fillTag   := armTag
+            lastFill  := bar_index
+            trDir     := armDir
+            trEntry   := armFtc
+            trSl      := armSl
+            trInitSl  := armSl
+            trTp1     := armDir == 1 ? armFtc + tp1R * slD : armFtc - tp1R * slD
+            trTp2     := armDir == 1 ? armFtc + tp2R * slD : armFtc - tp2R * slD
+            trBeMoved := false
+            if showLevels
+                box.new(bar_index, math.max(armFtc, armSl), bar_index + 8, math.min(armFtc, armSl), border_color = color.new(armDir == 1 ? colLong : colShort, 65), bgcolor = color.new(armDir == 1 ? colLong : colShort, 88))
+                line.new(bar_index, trTp2, bar_index + 14, trTp2, color = color.new(colLong, 25), width = 2)
+                if tp1R > 0
+                    line.new(bar_index, trTp1, bar_index + 14, trTp1, color = color.new(colFlip, 40), style = line.style_dashed)
+                line.new(bar_index, trSl,  bar_index + 14, trSl,  color = color.new(colShort, 25), width = 2)
+        armFtc := na
+        armDir := 0
+    else if armAge >= ftcWait
+        armFtc := na
+        armDir := 0
+
+// ─── Signals & Labels ──────────────────────────────────────────────────────────
+plotshape(longFill,  title = "TREX Long",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.small, text = "L")
+plotshape(shortFill, title = "TREX Short", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.small, text = "S")
+
+if longFill
+    label.new(bar_index, low - 0.15 * catr, "L · " + fillTag, style = label.style_label_up, color = fillTag == "FLIP" ? colFlip : colLong, textcolor = color.white, size = size.tiny)
+if shortFill
+    label.new(bar_index, high + 0.15 * catr, "S · " + fillTag, style = label.style_label_down, color = fillTag == "FLIP" ? colFlip : colShort, textcolor = color.white, size = size.tiny)
+
+// ─── On-Chart Performance Stats Table ──────────────────────────────────────────
+var table tbl = table.new(position.top_right, 2, 6, bgcolor = color.new(#0f172a, 15), border_color = color.new(#334155, 40), border_width = 1)
+if showStats and barstate.islast
+    decisive = trWins + trLosses
+    wr = decisive > 0 ? (trWins * 100.0 / decisive) : 0.0
+    tot = trWins + trLosses + trBeCount
+    nlr = tot > 0 ? ((trWins + trBeCount) * 100.0 / tot) : 0.0
+    pf = trLosses > 0 ? (trWins * tp2R) / trLosses : 99.0
+    table.cell(tbl, 0, 0, "TREX Pro v3 (" + timeframe.period + ")", text_color = color.white, text_size = size.small)
+    table.cell(tbl, 1, 0, "Pattern " + patTfOf() + " / Str " + strTfOf(), text_color = colFlip, text_size = size.small)
+    table.cell(tbl, 0, 1, "Trades (W / L / BE)", text_color = color.silver, text_size = size.tiny)
+    table.cell(tbl, 1, 1, str.tostring(tot) + " (" + str.tostring(trWins) + "/" + str.tostring(trLosses) + "/" + str.tostring(trBeCount) + ")", text_color = color.white, text_size = size.tiny)
+    table.cell(tbl, 0, 2, "Win Rate / Non-Loss", text_color = color.silver, text_size = size.tiny)
+    table.cell(tbl, 1, 2, str.tostring(wr, "#.1") + "% / " + str.tostring(nlr, "#.1") + "%", text_color = colLong, text_size = size.tiny)
+    table.cell(tbl, 0, 3, "Net R / Profit Factor", text_color = color.silver, text_size = size.tiny)
+    table.cell(tbl, 1, 3, (trNetR >= 0 ? "+" : "") + str.tostring(trNetR, "#.1") + "R · PF " + str.tostring(pf, "#.2"), text_color = trNetR >= 0 ? colLong : colShort, text_size = size.tiny)
+    table.cell(tbl, 0, 4, "Target R:R / BE", text_color = color.silver, text_size = size.tiny)
+    table.cell(tbl, 1, 4, str.tostring(tp2R, "#.1") + "R · BE @" + str.tostring(tp1R, "#.2") + "R", text_color = color.white, text_size = size.tiny)
+    table.cell(tbl, 0, 5, "HTF Bias", text_color = color.silver, text_size = size.tiny)
+    table.cell(tbl, 1, 5, (mtfLongOk and mtfShortOk) ? "Neutral" : mtfLongOk ? "Bullish" : mtfShortOk ? "Bearish" : "Filtered", text_color = mtfLongOk ? colLong : colShort, text_size = size.tiny)
+
+alertcondition(longFill,    title = "TREX Pro Long",      message = "TREX Pro v3 LONG fill on {{ticker}} ({{interval}})")
+alertcondition(shortFill,   title = "TREX Pro Short",     message = "TREX Pro v3 SHORT fill on {{ticker}} ({{interval}})")
+alertcondition(hitBeEvent,  title = "TREX Free-Risk BE",  message = "TREX Pro v3 reached BE trigger — move SL to Breakeven")
+alertcondition(hitTp2Event, title = "TREX TP2 Target",    message = "TREX Pro v3 hit TP2 target")
+alertcondition(hitSlEvent,  title = "TREX Stop Loss",     message = "TREX Pro v3 stopped out")
+
+plot(catr, "customATR", display = display.data_window)

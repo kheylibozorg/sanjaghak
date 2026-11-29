@@ -1,0 +1,388 @@
+//@version=5
+// TREX Sniper High-WR Limit Engine — Multi-Timeframe (5m / 15m / 1h / 4h / 1D)
+// Pre-Armed Limit Order Architecture + MTF Structure Alignment + Anti-Trap Filters
+// TP: 1.20R | Risk-Free BE: Disabled (Pure Fixed Target)
+indicator("TREX Sniper High-WR Limit", overlay = true, max_labels_count = 300,
+          max_lines_count = 300, max_boxes_count = 150, max_bars_back = 500, explicit_plot_zorder = true)
+
+// ── 1. Inputs ─────────────────────────────────────────────────────────────────
+tpR             = input.float(1.20, "Target R-Multiple (>= 1.2R)", minval = 1.2, step = 0.1, group = "Execution & Risk")
+beAtR           = input.float(0.00, "Move SL to Break-Even at R (0 = Off)", minval = 0.0, step = 0.05, group = "Execution & Risk")
+ftcWait         = input.int(12, "Limit Order Expiry (bars)", minval = 3, maxval = 30, group = "Execution & Risk")
+cooldownBars    = input.int(3, "Cooldown After Fill (bars)", minval = 0, group = "Execution & Risk")
+
+useSniperMode   = input.bool(true, "Sniper High-WR Mode (EMA50 Slope + Deep PB + Strict FTC)", group = "TREX Setups")
+useFtcSetup     = input.bool(true, "Setup 1: 2nd-Test Pivot -> FTC Limit", group = "TREX Setups")
+useFlipSetup    = input.bool(false, "Setup 2: Impulse BOS Flip FTB Limit", group = "TREX Setups")
+usePbSetup      = input.bool(true, "Setup 3: MTF Trend Value Pullback Limit", group = "TREX Setups")
+
+minLegAtr       = input.float(2.8, "Pivot Min Leg x customATR", step = 0.1, group = "Pivot & FTC")
+ftcSlAtr        = input.float(0.50, "FTC Stop Buffer x customATR", step = 0.05, group = "Pivot & FTC")
+minRoomR        = input.float(2.0, "Min Room to Opposite Pivot (R)", step = 0.1, group = "Pivot & FTC")
+
+emaSepAtr       = input.float(0.80, "HTF EMA50-EMA200 Separation x ATR", step = 0.1, group = "MTF & Regime")
+pbRsiThresh     = input.int(36, "Pullback RSI Threshold (Long <= N / Short >= 100-N)", minval = 20, maxval = 48, group = "MTF & Regime")
+pbDipAtr        = input.float(0.75, "Pullback Resting Limit Offset x ATR", step = 0.05, group = "MTF & Regime")
+pbSlAtr         = input.float(2.20, "Pullback Stop Distance x ATR", step = 0.1, group = "MTF & Regime")
+useSession      = input.bool(true, "London/NY Session Filter (FX Intraday <= 1H)", group = "MTF & Regime")
+useVolFilter    = input.bool(true, "Anti-Chop Volatility Guard (ATR10 >= 0.72 * cATR)", group = "MTF & Regime")
+
+colLong         = input.color(#10b981, "Long Limit / TP", group = "Visuals")
+colShort        = input.color(#ef4444, "Short Limit / SL", group = "Visuals")
+colArm          = input.color(#f59e0b, "Pre-Armed Limit Zone", group = "Visuals")
+
+// ── 2. Exact TREX Weighted Custom ATR ─────────────────────────────────────────
+catr = (ta.atr(5) * 1.0 + ta.atr(10) * 1.0 + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+atr10 = ta.atr(10)
+rng   = math.max(high - low, 1e-10)
+body  = math.abs(close - open)
+rsi14 = ta.rsi(close, 14)
+
+// ── 3. Multi-Timeframe Structure Ladder (4x Pattern TF & 16x Structure TF) ───
+patternTf() =>
+    p = timeframe.period
+    p == "1" or p == "3" ? "5" : p == "5" ? "15" : p == "15" or p == "30" ? "60" : p == "60" or p == "120" ? "240" : p == "240" or p == "180" or p == "360" ? "D" : p == "D" ? "W" : "M"
+
+structTf() =>
+    p = timeframe.period
+    p == "1" or p == "3" ? "15" : p == "5" ? "60" : p == "15" or p == "30" ? "240" : p == "60" or p == "120" ? "D" : p == "240" or p == "180" or p == "360" ? "W" : "M"
+
+ema50  = ta.ema(close, 50)
+ema200 = ta.ema(close, 200)
+ema400 = ta.ema(close, 400)
+
+ptfEma50 = request.security(syminfo.tickerid, patternTf(), ta.ema(close, 50), barmerge.gaps_off, barmerge.lookahead_off)
+stfEma50 = request.security(syminfo.tickerid, structTf(),  ta.ema(close, 50), barmerge.gaps_off, barmerge.lookahead_off)
+
+ema50SlopeUp = not useSniperMode or ema50 > ema50[5]
+ema50SlopeDn = not useSniperMode or ema50 < ema50[5]
+upStrong = ema50 > ema200 + emaSepAtr * catr and ema200 > ema200[15] and close > ema200 and ema200 > ema400 and ema50SlopeUp and (na(ptfEma50) or close >= ptfEma50 - 0.5 * catr)
+dnStrong = ema50 < ema200 - emaSepAtr * catr and ema200 < ema200[15] and close < ema200 and ema200 < ema400 and ema50SlopeDn and (na(ptfEma50) or close <= ptfEma50 + 0.5 * catr)
+
+isFxIntraday = syminfo.type == "forex" and timeframe.isintraday and timeframe.multiplier <= 60
+inSession    = not useSession or not isFxIntraday or (hour(time, "UTC") >= 7 and hour(time, "UTC") <= 19)
+volOk        = not useVolFilter or atr10 >= 0.72 * catr
+
+// ── 4. TREX Candle Classification & Pivot Cover Detection ─────────────────────
+cTypeAt(off) =>
+    float a = catr[off]
+    float r = math.max(high[off] - low[off], 1e-10) / math.max(a, 1e-10)
+    r < 0.80 ? 0 : r <= 1.20 ? 1 : r <= 2.50 ? 2 : 3
+
+isMasterAt(off, bullish) =>
+    float r = math.max(high[off] - low[off], 1e-10)
+    float b = math.abs(close[off] - open[off])
+    float u = high[off] - math.max(close[off], open[off])
+    float d = math.min(close[off], open[off]) - low[off]
+    bool dirOk = bullish ? close[off] > open[off] : close[off] < open[off]
+    cTypeAt(off) == 1 and dirOk and (b / r >= 0.80 or u / r >= 0.80 or d / r >= 0.80)
+
+lastThird(bearish) =>
+    float third = rng / 3.0
+    bearish ? close <= low + third : close >= high - third
+
+coverHighAt(eOff) =>
+    bool ok = false
+    float ext = high[eOff]
+    float inn = math.min(open[eOff], close[eOff])
+    float legLow = ta.lowest(low, 41)[eOff]
+    bool legOk = (high[eOff] - legLow) >= minLegAtr * catr[eOff]
+    bool m = isMasterAt(eOff, true)
+    bool longish = cTypeAt(eOff) >= 2
+    float line = m ? low[eOff] : longish ? high[eOff] - catr[eOff] : na
+    if not na(line) and legOk and close < line and lastThird(true)
+        ok := true
+    [ok, ext, inn]
+
+coverLowAt(eOff) =>
+    bool ok = false
+    float ext = low[eOff]
+    float inn = math.max(open[eOff], close[eOff])
+    float legHigh = ta.highest(high, 41)[eOff]
+    bool legOk = (legHigh - low[eOff]) >= minLegAtr * catr[eOff]
+    bool m = isMasterAt(eOff, false)
+    bool longish = cTypeAt(eOff) >= 2
+    float line = m ? high[eOff] : longish ? low[eOff] + catr[eOff] : na
+    if not na(line) and legOk and close > line and lastThird(false)
+        ok := true
+    [ok, ext, inn]
+
+[cH1, xH1, iH1] = coverHighAt(1)
+[cH2, xH2, iH2] = coverHighAt(2)
+[cL1, xL1, iL1] = coverLowAt(1)
+[cL2, xL2, iL2] = coverLowAt(2)
+
+newHighPivot = cH1 or (cH2 and not cH1)
+newLowPivot  = cL1 or (cL2 and not cL1)
+highExt = cH1 ? xH1 : xH2
+highIn  = cH1 ? iH1 : iH2
+lowExt  = cL1 ? xL1 : xL2
+lowIn   = cL1 ? iL1 : iL2
+
+if newHighPivot and newLowPivot
+    if (highExt - highIn) >= (lowIn - lowExt)
+        newLowPivot := false
+    else
+        newHighPivot := false
+
+var float[] resPx  = array.new_float()
+var float[] resAtr = array.new_float()
+var int[]   resBar = array.new_int()
+var float[] supPx  = array.new_float()
+var float[] supAtr = array.new_float()
+var int[]   supBar = array.new_int()
+
+isRevHigh = false
+isRevLow  = false
+
+if newHighPivot
+    nR = array.size(resPx)
+    if nR > 0
+        for idx = nR - 1 to 0
+            px = array.get(resPx, idx)
+            a  = array.get(resAtr, idx)
+            bk = array.get(resBar, idx)
+            if math.abs(highExt - px) <= 0.70 * math.max(catr, a) and bar_index - bk >= 4
+                look = math.min(300, bar_index - bk)
+                away = px - ta.lowest(low, math.max(1, look + 1))
+                broken = ta.highest(close, math.max(1, look + 1)) > px + 0.20 * a
+                if away >= (useSniperMode ? 1.2 : 1.0) * a and not broken
+                    isRevHigh := true
+                break
+    array.push(resPx, highExt), array.push(resAtr, catr), array.push(resBar, bar_index)
+    if array.size(resPx) > 40
+        array.shift(resPx), array.shift(resAtr), array.shift(resBar)
+
+if newLowPivot
+    nS = array.size(supPx)
+    if nS > 0
+        for idx = nS - 1 to 0
+            px = array.get(supPx, idx)
+            a  = array.get(supAtr, idx)
+            bk = array.get(supBar, idx)
+            if math.abs(lowExt - px) <= 0.70 * math.max(catr, a) and bar_index - bk >= 4
+                look = math.min(300, bar_index - bk)
+                away = ta.highest(high, math.max(1, look + 1)) - px
+                broken = ta.lowest(close, math.max(1, look + 1)) < px - 0.20 * a
+                if away >= (useSniperMode ? 1.2 : 1.0) * a and not broken
+                    isRevLow := true
+                break
+    array.push(supPx, lowExt), array.push(supAtr, catr), array.push(supBar, bar_index)
+    if array.size(supPx) > 40
+        array.shift(supPx), array.shift(supAtr), array.shift(supBar)
+
+roomR(dir, ext, slDist) =>
+    float rm = 99.0
+    if slDist <= 0
+        rm := 0.0
+    else if dir == 1
+        float best = 1e20
+        sz = array.size(resPx)
+        if sz > 0
+            for k = 0 to sz - 1
+                px = array.get(resPx, k)
+                if px > ext and px < best
+                    best := px
+        if best < 1e20
+            rm := (best - ext) / slDist
+    else
+        float best = -1e20
+        sz = array.size(supPx)
+        if sz > 0
+            for k = 0 to sz - 1
+                px = array.get(supPx, k)
+                if px < ext and px > best
+                    best := px
+        if best > -1e20
+            rm := (ext - best) / slDist
+    rm
+
+// ── 5. Swing Flip FTB Tracking (Setup 2) ──────────────────────────────────────
+swH = ta.pivothigh(high, 8, 4)
+swL = ta.pivotlow(low, 8, 4)
+var float lastSwH = na
+var int   swHBreakBar = -1
+var bool  swHUsed = false
+var float lastSwL = na
+var int   swLBreakBar = -1
+var bool  swLUsed = false
+
+if not na(swH)
+    lastSwH := swH
+    swHBreakBar := -1
+    swHUsed := false
+if not na(swL)
+    lastSwL := swL
+    swLBreakBar := -1
+    swLUsed := false
+
+if not na(lastSwH) and swHBreakBar < 0 and close > lastSwH + 0.25 * catr
+    swHBreakBar := bar_index
+if not na(lastSwL) and swLBreakBar < 0 and close < lastSwL - 0.25 * catr
+    swLBreakBar := bar_index
+
+// ── 6. Pre-Armed Limit Order State Machine ────────────────────────────────────
+var float armEntry = na
+var float armSl    = na
+var float armTp    = na
+var float armBe    = na
+var int   armDir   = 0
+var int   armAge   = 0
+var string armTag  = ""
+var int   lastFill = -9999
+
+var float actEntry = na
+var float actSl    = na
+var float actTp    = na
+var float actBe    = na
+var int   actDir   = 0
+var bool  actBeHit = false
+
+bool longFilled  = false
+bool shortFilled = false
+
+if actDir != 0
+    bool hitSl = actDir == 1 ? low <= (actBeHit ? actEntry : actSl) : high >= (actBeHit ? actEntry : actSl)
+    bool hitTp = actDir == 1 ? high >= actTp : low <= actTp
+    if hitSl or hitTp
+        actDir := 0
+        actEntry := na
+        actSl := na
+        actTp := na
+        actBe := na
+        actBeHit := false
+    else if beAtR > 0 and not actBeHit
+        if (actDir == 1 and high >= actBe) or (actDir == -1 and low <= actBe)
+            actBeHit := true
+
+if not na(armEntry) and actDir == 0
+    armAge += 1
+    bool inv = armDir == 1 ? low <= armSl : high >= armSl
+    bool tag = armDir == 1 ? low <= armEntry : high >= armEntry
+    bool missed = armDir == 1 ? high >= armTp : low <= armTp
+    if inv
+        armEntry := na
+        armDir := 0
+    else if tag
+        longFilled  := armDir == 1
+        shortFilled := armDir == -1
+        lastFill    := bar_index
+        actDir      := armDir
+        actEntry    := armEntry
+        actSl       := armSl
+        actTp       := armTp
+        actBe       := armBe
+        actBeHit    := false
+        armEntry    := na
+        armDir      := 0
+    else if missed or armAge >= ftcWait
+        armEntry := na
+        armDir := 0
+
+bool armedLongNow  = false
+bool armedShortNow = false
+
+if actDir == 0 and inSession and volOk and (bar_index - lastFill >= cooldownBars)
+    // Priority 1: 2nd-Test FTC Limit (Sniper enforces upStrong/dnStrong + RSI cap + >=2R room)
+    bool ftcBullOk = useSniperMode ? (upStrong and rsi14 < 58) : (close >= ema200 - 0.20 * catr and ema200 >= ema200[15] and rsi14 < 62)
+    bool ftcBearOk = useSniperMode ? (dnStrong and rsi14 > 42) : (close <= ema200 + 0.20 * catr and ema200 <= ema200[15] and rsi14 > 38)
+    float ftcOff = useSniperMode ? 0.15 * catr : 0.20 * catr
+    float ftcMinRoom = useSniperMode ? math.max(minRoomR, 2.0) : minRoomR
+
+    if useFtcSetup and isRevLow and ftcBullOk
+        float sl = lowExt - ftcSlAtr * catr
+        float ftc = math.max((lowExt + lowIn) * 0.5, lowExt + ftcOff)
+        float sd = ftc - sl
+        if sd >= 0.25 * catr and roomR(1, lowExt, sd) >= ftcMinRoom
+            armEntry := ftc, armSl := sl, armTp := ftc + tpR * sd
+            armBe := beAtR > 0 ? ftc + beAtR * sd : na
+            armDir := 1, armAge := 0, armTag := "FTC", armedLongNow := true
+    else if useFtcSetup and isRevHigh and ftcBearOk
+        float sl = highExt + ftcSlAtr * catr
+        float ftc = math.min((highExt + highIn) * 0.5, highExt - ftcOff)
+        float sd = sl - ftc
+        if sd >= 0.25 * catr and roomR(-1, highExt, sd) >= ftcMinRoom
+            armEntry := ftc, armSl := sl, armTp := ftc - tpR * sd
+            armBe := beAtR > 0 ? ftc - beAtR * sd : na
+            armDir := -1, armAge := 0, armTag := "FTC", armedShortNow := true
+
+    // Priority 2: Impulse Flip FTB Limit
+    if not armedLongNow and not armedShortNow and useFlipSetup
+        float flipMinImp = useSniperMode ? 2.2 : 1.8
+        float flipSlAtr = useSniperMode ? 1.60 : 1.40
+        float flipMaxRsiL = useSniperMode ? 60 : 63
+        float flipMinRsiS = useSniperMode ? 40 : 37
+        if upStrong and not na(lastSwH) and swHBreakBar > 0 and not swHUsed and (bar_index - swHBreakBar >= 1) and (bar_index - swHBreakBar <= 6)
+            float imp = (ta.highest(high, bar_index - swHBreakBar + 1) - lastSwH) / catr
+            bool cleanPull = ta.lowest(low, bar_index - swHBreakBar) > lastSwH + 0.10 * catr
+            bool valueProx = not useSniperMode or math.abs(lastSwH - ema50) <= 0.90 * catr
+            if imp >= flipMinImp and cleanPull and valueProx and close > lastSwH + 0.40 * catr and rsi14 >= 46 and rsi14 <= flipMaxRsiL
+                float entry = lastSwH + 0.05 * catr
+                float sl = entry - flipSlAtr * catr
+                float sd = entry - sl
+                swHUsed := true
+                armEntry := entry, armSl := sl, armTp := entry + tpR * sd
+                armBe := beAtR > 0 ? entry + beAtR * sd : na
+                armDir := 1, armAge := 0, armTag := "FLIP", armedLongNow := true
+        else if dnStrong and not na(lastSwL) and swLBreakBar > 0 and not swLUsed and (bar_index - swLBreakBar >= 1) and (bar_index - swLBreakBar <= 6)
+            float imp = (lastSwL - ta.lowest(low, bar_index - swLBreakBar + 1)) / catr
+            bool cleanPull = ta.highest(high, bar_index - swLBreakBar) < lastSwL - 0.10 * catr
+            bool valueProx = not useSniperMode or math.abs(lastSwL - ema50) <= 0.90 * catr
+            if imp >= flipMinImp and cleanPull and valueProx and close < lastSwL - 0.40 * catr and rsi14 >= flipMinRsiS and rsi14 <= 54
+                float entry = lastSwL - 0.05 * catr
+                float sl = entry + flipSlAtr * catr
+                float sd = sl - entry
+                swLUsed := true
+                armEntry := entry, armSl := sl, armTp := entry - tpR * sd
+                armBe := beAtR > 0 ? entry - beAtR * sd : na
+                armDir := -1, armAge := 0, armTag := "FLIP", armedShortNow := true
+
+    // Priority 3: MTF Trend Deep Value Pullback Limit + Anti-Panic Spike Guard
+    if not armedLongNow and not armedShortNow and usePbSetup and rng <= 2.0 * catr
+        bool panicBear = useSniperMode and close < open and cTypeAt(0) == 3
+        bool panicBull = useSniperMode and close > open and cTypeAt(0) == 3
+        if upStrong and not panicBear and rsi14 <= pbRsiThresh and rsi14[1] > pbRsiThresh
+            float entry = low - pbDipAtr * catr
+            float sl = entry - pbSlAtr * catr
+            float sd = entry - sl
+            armEntry := entry, armSl := sl, armTp := entry + tpR * sd
+            armBe := beAtR > 0 ? entry + beAtR * sd : na
+            armDir := 1, armAge := 0, armTag := "PB", armedLongNow := true
+        else if dnStrong and not panicBull and rsi14 >= 64 and rsi14[1] < 64
+            float entry = high + pbDipAtr * catr
+            float sl = entry + pbSlAtr * catr
+            float sd = sl - entry
+            armEntry := entry, armSl := sl, armTp := entry - tpR * sd
+            armBe := beAtR > 0 ? entry - beAtR * sd : na
+            armDir := -1, armAge := 0, armTag := "PB", armedShortNow := true
+
+// ── 7. Visuals: Pre-Armed Limit Order Projections & Dashboard ─────────────────
+if armedLongNow or armedShortNow
+    string sideTxt = armedLongNow ? "BUY LIMIT [" + armTag + "]" : "SELL LIMIT [" + armTag + "]"
+    label.new(bar_index, armedLongNow ? armEntry : armEntry, sideTxt + " @ " + str.tostring(armEntry, format.mintick) + "\nSL: " + str.tostring(armSl, format.mintick) + " | TP: " + str.tostring(armTp, format.mintick), style = armedLongNow ? label.style_label_up : label.style_label_down, color = color.new(colArm, 15), textcolor = color.black, size = size.tiny)
+
+plot(not na(armEntry) ? armEntry : actEntry, "Limit Entry", color = not na(armEntry) ? colArm : color.new(colLong, 10), style = plot.style_linebr, linewidth = 2)
+plot(not na(armSl) ? armSl : actSl, "Stop Loss", color = colShort, style = plot.style_linebr, linewidth = 1)
+plot(not na(armTp) ? armTp : actTp, "Take Profit", color = colLong, style = plot.style_linebr, linewidth = 1)
+plot(not na(armBe) ? armBe : actBe, "Risk-Free BE", color = color.new(#38bdf8, 35), style = plot.style_linebr, linewidth = 1)
+
+plotshape(longFilled,  title = "Long Limit Filled",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.small, text = "FILL L")
+plotshape(shortFilled, title = "Short Limit Filled", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.small, text = "FILL S")
+
+// Pre-Fill Alerts (fires BEFORE price tags the limit level so you can place resting limit orders!)
+alertcondition(armedLongNow,  title = "ARM BUY LIMIT",  message = 'TREX ARM BUY LIMIT @ {{plot("Limit Entry")}} | SL {{plot("Stop Loss")}} | TP {{plot("Take Profit")}}')
+alertcondition(armedShortNow, title = "ARM SELL LIMIT", message = 'TREX ARM SELL LIMIT @ {{plot("Limit Entry")}} | SL {{plot("Stop Loss")}} | TP {{plot("Take Profit")}}')
+alertcondition(longFilled or shortFilled, title = "LIMIT FILLED", message = 'TREX Limit Order Filled @ {{plot("Limit Entry")}}')
+
+var table dash = table.new(position.top_right, 2, 5, bgcolor = color.new(#0f172a, 15), border_color = color.new(#334155, 40), border_width = 1)
+if barstate.islast
+    table.cell(dash, 0, 0, useSniperMode ? "TREX Sniper WR" : "TREX Pro Limit", text_color = color.white, text_size = size.small)
+    table.cell(dash, 1, 0, timeframe.period + " | " + str.tostring(tpR, "#.0") + "R", text_color = #38bdf8, text_size = size.small)
+    table.cell(dash, 0, 1, "MTF Regime", text_color = #94a3b8, text_size = size.tiny)
+    table.cell(dash, 1, 1, upStrong ? "BULLISH" : dnStrong ? "BEARISH" : "NEUTRAL", text_color = upStrong ? colLong : dnStrong ? colShort : #cbd5e1, text_size = size.tiny)
+    table.cell(dash, 0, 2, "Armed Order", text_color = #94a3b8, text_size = size.tiny)
+    table.cell(dash, 1, 2, armDir == 1 ? "BUY @ " + str.tostring(armEntry, format.mintick) : armDir == -1 ? "SELL @ " + str.tostring(armEntry, format.mintick) : "WAITING", text_color = armDir != 0 ? colArm : #cbd5e1, text_size = size.tiny)
+    table.cell(dash, 0, 3, "SL / TP", text_color = #94a3b8, text_size = size.tiny)
+    table.cell(dash, 1, 3, not na(armSl) ? str.tostring(armSl, format.mintick) + " / " + str.tostring(armTp, format.mintick) : "—", text_color = color.white, text_size = size.tiny)
+    table.cell(dash, 0, 4, "customATR / RSI", text_color = #94a3b8, text_size = size.tiny)
+    table.cell(dash, 1, 4, str.tostring(catr, format.mintick) + " | " + str.tostring(rsi14, "#.0"), text_color = #cbd5e1, text_size = size.tiny)

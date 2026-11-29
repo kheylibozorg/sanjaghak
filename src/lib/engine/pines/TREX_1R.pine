@@ -1,0 +1,301 @@
+//@version=5
+indicator("TREX Pro Limit v3 [MTF 5m/15m/1h/4h]", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=200)
+
+// =============================================================================
+// TREX PRO LIMIT v3 — Trigger Price Action (Saeed Khakestar Methodology)
+// Upgrades vs v1/v2:
+//  1. Removes 0.5% price block -> fully ATR-adaptive for 5m / 15m / 1h / 4h / 1D
+//  2. Non-repainting Dual-HTF (Pattern TF + Structure TF) confirmed-bar sync
+//  3. Macro EMA200 separation filter (>= 1.50 * customATR) + ADX Range Extreme
+//  4. Pre-Entry Limit Order placement (arms LIMIT BUY/SELL with SL & TP lines BEFORE fill)
+//  5. No premature BE clipping by default (BE optional at >= 0.70R)
+// =============================================================================
+
+grpSig   = "1. Trigger Price Action & Trend Alignment"
+tpR          = input.float(1.00, "Take Profit (R:R >= 1.0)", minval=1.0, maxval=4.0, step=0.05, group=grpSig)
+slMult       = input.float(1.80, "Stop Loss Buffer (x customATR)", minval=0.8, maxval=3.5, step=0.1, group=grpSig)
+entryFrac    = input.float(0.30, "Limit Order Pullback Depth [0.15-0.55]", minval=0.10, maxval=0.65, step=0.05, group=grpSig)
+bbMult       = input.float(1.80, "Exhaustion Bollinger Multiplier", minval=1.2, maxval=2.6, step=0.05, group=grpSig)
+rsiThresh    = input.int(38, "RSI14 Exhaustion Max (Short = 100 - X)", minval=20, maxval=48, group=grpSig)
+emaDistMult  = input.float(1.50, "Macro EMA200 Separation (x customATR)", minval=0.0, maxval=3.0, step=0.1, group=grpSig)
+wickMin      = input.float(0.50, "Min Directional Rejection Close Ratio", minval=0.40, maxval=0.85, step=0.05, group=grpSig)
+bodyMin      = input.float(0.00, "Min Conviction Body Ratio", minval=0.0, maxval=0.50, step=0.05, group=grpSig)
+useRangeMR   = input.bool(true, "Allow Low-ADX (<20) Range Extremes", group=grpSig)
+usePivotSwp  = input.bool(false, "Allow Fresh Pivot Stop-Hunt 2B Sweeps", group=grpSig)
+
+grpOrd   = "2. Limit Order Execution & Risk"
+waitBars     = input.int(8, "Limit Order Expiry (Bars)", minval=2, maxval=30, group=grpOrd)
+beAtR        = input.float(0.00, "Optional Break-Even Trigger (0 = Off)", minval=0.0, maxval=1.5, step=0.05, group=grpOrd)
+cooldownBars = input.int(2, "Cooldown Bars After Fill", minval=0, maxval=20, group=grpOrd)
+
+grpVis   = "3. Chart Visuals"
+showBands    = input.bool(true, "Plot Bollinger & EMA200", group=grpVis)
+showTable    = input.bool(true, "Show Live Performance Dashboard", group=grpVis)
+
+// --- Exact Saeed Khakestar customATR (main148.txt p. 132) ---
+a5   = ta.atr(5)
+a10  = ta.atr(10)
+a21  = ta.atr(21)
+a66  = ta.atr(66)
+a132 = ta.atr(132)
+a264 = ta.atr(264)
+catr = (a5 + a10 + 2.0 * a21 + 3.0 * a66 + 5.0 * a132 + 8.0 * a264) / 20.0
+
+// --- Core Trigger Indicators ---
+ema200 = ta.ema(close, 200)
+sma20  = ta.sma(close, 20)
+std20  = ta.stdev(close, 20)
+bbUp   = sma20 + bbMult * std20
+bbLo   = sma20 - bbMult * std20
+rsi14  = ta.rsi(close, 14)
+[_, _, adx14] = ta.dmi(14, 14)
+
+// --- Adaptive Fractal MTF Hierarchy (5m -> 15m/1H | 15m -> 1H/4H | 1H -> 4H/1D | 4H -> 1D/1W) ---
+secNow = timeframe.in_seconds(timeframe.period)
+tfPattern   = secNow <= 300 ? "15" : secNow <= 900 ? "60" : secNow <= 3600 ? "240" : secNow <= 14400 ? "D" : "W"
+tfStructure = secNow <= 300 ? "60" : secNow <= 900 ? "240" : secNow <= 3600 ? "D" : secNow <= 14400 ? "W" : "M"
+
+// Non-repainting confirmed HTF closes & EMA50
+[htf1Close, htf1Ema50] = request.security(syminfo.tickerid, tfPattern,   [close[1], ta.ema(close, 50)[1]], lookahead=barmerge.lookahead_on)
+[htf2Close, htf2Ema50] = request.security(syminfo.tickerid, tfStructure, [close[1], ta.ema(close, 50)[1]], lookahead=barmerge.lookahead_on)
+
+htf1Bull = not na(htf1Ema50) and htf1Close > htf1Ema50
+htf1Bear = not na(htf1Ema50) and htf1Close < htf1Ema50
+htf2Bull = na(htf2Ema50) or htf2Close > htf2Ema50
+htf2Bear = na(htf2Ema50) or htf2Close < htf2Ema50
+
+// --- Fresh Structural Pivot Zones (5-bar fractals, clean breakout invalidation) ---
+var float[] resPx  = array.new_float()
+var float[] resAtr = array.new_float()
+var int[]   resBar = array.new_int()
+var bool[]  resBrk = array.new_bool()
+
+var float[] supPx  = array.new_float()
+var float[] supAtr = array.new_float()
+var int[]   supBar = array.new_int()
+var bool[]  supBrk = array.new_bool()
+
+if array.size(resPx) > 0
+    for idx = 0 to array.size(resPx) - 1
+        if not array.get(resBrk, idx) and close > array.get(resPx, idx) + 0.25 * array.get(resAtr, idx)
+            array.set(resBrk, idx, true)
+
+if array.size(supPx) > 0
+    for idx = 0 to array.size(supPx) - 1
+        if not array.get(supBrk, idx) and close < array.get(supPx, idx) - 0.25 * array.get(supAtr, idx)
+            array.set(supBrk, idx, true)
+
+isPivotH = bar_index >= 4 and high[2] >= math.max(high[4], math.max(high[3], math.max(high[1], high)))
+isPivotL = bar_index >= 4 and low[2]  <= math.min(low[4],  math.min(low[3],  math.min(low[1],  low)))
+
+if isPivotH and not na(catr)
+    array.push(resPx, high[2]), array.push(resAtr, catr), array.push(resBar, bar_index - 2), array.push(resBrk, false)
+    if array.size(resPx) > 35
+        array.shift(resPx), array.shift(resAtr), array.shift(resBar), array.shift(resBrk)
+
+if isPivotL and not na(catr)
+    array.push(supPx, low[2]), array.push(supAtr, catr), array.push(supBar, bar_index - 2), array.push(supBrk, false)
+    if array.size(supPx) > 35
+        array.shift(supPx), array.shift(supAtr), array.shift(supBar), array.shift(supBrk)
+
+// --- Position & Pre-Entry Limit State Machine ---
+var int   armDir = 0
+var float armEntry = na
+var float armSl = na
+var float armTp = na
+var int   armAge = 0
+var line  armLnE = na
+var line  armLnS = na
+var line  armLnT = na
+
+var int   posDir = 0
+var float posEntry = na
+var float posSl = na
+var float posTp = na
+var bool  posBe = false
+var int   lastFillBar = -9999
+
+var int statSig  = 0
+var int statFill = 0
+var int statWin  = 0
+var int statLoss = 0
+var int statBe   = 0
+var float netR   = 0.0
+
+evWin = false
+evLoss = false
+evFill = false
+evArmBuy = false
+evArmSell = false
+
+// 1. Check Active Trade (SL checked before TP for realistic conservative fill)
+if posDir != 0
+    slDist = math.abs(posEntry - posSl)
+    curSl  = posBe ? posEntry : posSl
+    if posDir == 1
+        if low <= curSl
+            if posBe
+                statBe += 1
+            else
+                statLoss += 1
+                netR -= 1.0
+                evLoss := true
+            posDir := 0
+        else if high >= posTp
+            statWin += 1
+            netR += tpR
+            evWin := true
+            posDir := 0
+        else if beAtR > 0 and not posBe and high >= posEntry + beAtR * slDist
+            posBe := true
+    else
+        if high >= curSl
+            if posBe
+                statBe += 1
+            else
+                statLoss += 1
+                netR -= 1.0
+                evLoss := true
+            posDir := 0
+        else if low <= posTp
+            statWin += 1
+            netR += tpR
+            evWin := true
+            posDir := 0
+        else if beAtR > 0 and not posBe and low <= posEntry - beAtR * slDist
+            posBe := true
+
+// 2. Check Armed Pre-Entry Limit Order
+if armDir != 0
+    armAge += 1
+    inv = armDir == 1 ? low <= armSl : high >= armSl
+    tag = armDir == 1 ? low <= armEntry : high >= armEntry
+    if inv and not tag
+        armDir := 0
+    else if tag
+        statFill += 1
+        evFill := true
+        lastFillBar := bar_index
+        if inv
+            statLoss += 1
+            netR -= 1.0
+            evLoss := true
+        else if posDir == 0
+            posDir   := armDir
+            posEntry := armEntry
+            posSl    := armSl
+            posTp    := armTp
+            posBe    := false
+        armDir := 0
+    else if armAge >= waitBars
+        armDir := 0
+
+// Extend visual limit order lines while armed
+if armDir != 0
+    line.set_x2(armLnE, bar_index + 1)
+    line.set_x2(armLnS, bar_index + 1)
+    line.set_x2(armLnT, bar_index + 1)
+
+// 3. Evaluate New Trigger Price Action Signal (on confirmed close, zero repaint)
+ready = not na(catr) and catr > 0 and not na(ema200) and not na(std20) and std20 > 0 and not na(rsi14) and barstate.isconfirmed
+rng = math.max(high - low, syminfo.mintick)
+bodyRatio = math.abs(close - open) / rng
+
+tBull = (close - ema200 >= emaDistMult * catr) and htf1Bull and htf2Bull
+tBear = (ema200 - close >= emaDistMult * catr) and htf1Bear and htf2Bear
+mBull = useRangeMR and adx14 < 20 and rsi14 < 26
+mBear = useRangeMR and adx14 < 20 and rsi14 > 74
+
+rawLong  = ready and (tBull or mBull) and low  <= bbLo and rsi14 <= rsiThresh       and close > open and (close - low) / rng  >= wickMin and bodyRatio >= bodyMin
+rawShort = ready and (tBear or mBear) and high >= bbUp and rsi14 >= (100 - rsiThresh) and close < open and (high - close) / rng >= wickMin and bodyRatio >= bodyMin
+
+swpLong  = false
+swpShort = false
+if usePivotSwp and ready and not rawLong and not rawShort
+    if tBull and close > open and (close - low) / rng >= 0.55 and rsi14 <= 46 and bodyRatio >= math.max(0.18, bodyMin) and array.size(supPx) > 0
+        for j = array.size(supPx) - 1 to 0
+            if not array.get(supBrk, j) and (bar_index - array.get(supBar, j)) >= 6
+                zp = array.get(supPx, j)
+                za = array.get(supAtr, j)
+                if low < zp and low >= zp - 0.55 * za and close > zp
+                    swpLong := true
+                    break
+    if tBear and close < open and (high - close) / rng >= 0.55 and rsi14 >= 54 and bodyRatio >= math.max(0.18, bodyMin) and array.size(resPx) > 0
+        for j = array.size(resPx) - 1 to 0
+            if not array.get(resBrk, j) and (bar_index - array.get(resBar, j)) >= 6
+                zp = array.get(resPx, j)
+                za = array.get(resAtr, j)
+                if high > zp and high <= zp + 0.55 * za and close < zp
+                    swpShort := true
+                    break
+
+canArm = posDir == 0 and armDir == 0 and (bar_index - lastFillBar) >= cooldownBars
+
+if canArm and (rawLong or swpLong)
+    candE = low + entryFrac * (close - low)
+    candS = low - slMult * catr
+    slD   = candE - candS
+    if slD > 0.2 * catr and candE < close and candE > candS
+        armDir   := 1
+        armEntry := candE
+        armSl    := candS
+        armTp    := candE + tpR * slD
+        armAge   := 0
+        statSig  += 1
+        evArmBuy := true
+        armLnE := line.new(bar_index, armEntry, bar_index + waitBars, armEntry, color=color.new(#059669, 0), style=line.style_dashed, width=2)
+        armLnS := line.new(bar_index, armSl,    bar_index + waitBars, armSl,    color=color.new(#dc2626, 20), style=line.style_dotted, width=1)
+        armLnT := line.new(bar_index, armTp,    bar_index + waitBars, armTp,    color=color.new(#0284c7, 10), style=line.style_solid, width=1)
+        label.new(bar_index, low - 0.35 * catr, "LIMIT BUY\n" + str.tostring(armEntry, format.mintick) + "\nSL: " + str.tostring(armSl, format.mintick) + "\nTP: " + str.tostring(armTp, format.mintick), style=label.style_label_up, color=color.new(#059669, 10), textcolor=color.white, size=size.small)
+
+else if canArm and (rawShort or swpShort)
+    candE = high - entryFrac * (high - close)
+    candS = high + slMult * catr
+    slD   = candS - candE
+    if slD > 0.2 * catr and candE > close and candE < candS
+        armDir    := -1
+        armEntry  := candE
+        armSl     := candS
+        armTp     := candE - tpR * slD
+        armAge    := 0
+        statSig   += 1
+        evArmSell := true
+        armLnE := line.new(bar_index, armEntry, bar_index + waitBars, armEntry, color=color.new(#dc2626, 0), style=line.style_dashed, width=2)
+        armLnS := line.new(bar_index, armSl,    bar_index + waitBars, armSl,    color=color.new(#dc2626, 20), style=line.style_dotted, width=1)
+        armLnT := line.new(bar_index, armTp,    bar_index + waitBars, armTp,    color=color.new(#0284c7, 10), style=line.style_solid, width=1)
+        label.new(bar_index, high + 0.35 * catr, "LIMIT SELL\n" + str.tostring(armEntry, format.mintick) + "\nSL: " + str.tostring(armSl, format.mintick) + "\nTP: " + str.tostring(armTp, format.mintick), style=label.style_label_down, color=color.new(#dc2626, 10), textcolor=color.white, size=size.small)
+
+// --- Plots ---
+plot(showBands ? ema200 : na, "Macro EMA 200", color=color.new(#0f172a, 35), linewidth=2)
+plot(showBands ? bbUp   : na, "BB Upper",      color=color.new(#64748b, 60))
+plot(showBands ? bbLo   : na, "BB Lower",      color=color.new(#64748b, 60))
+
+plotshape(evFill, "Limit Filled", shape.diamond, location.abovebar, color.new(#d97706, 0), size=size.tiny)
+plotshape(evWin,  "TP Hit",       shape.triangleup, location.abovebar, color.new(#16a34a, 0), size=size.tiny)
+plotshape(evLoss, "SL Hit",       shape.triangledown, location.belowbar, color.new(#dc2626, 0), size=size.tiny)
+
+// --- Dashboard Table ---
+var table tbl = table.new(position.top_right, 2, 6, border_width=1, border_color=color.new(#cbd5e1, 30), bgcolor=color.new(#0f172a, 10))
+if barstate.islast and showTable
+    decTrades = statWin + statLoss + statBe
+    wr = decTrades > 0 ? (statWin * 100.0 / decTrades) : 0.0
+    table.cell(tbl, 0, 0, "TREX Pro Limit v3", text_color=color.white, text_size=size.small)
+    table.cell(tbl, 1, 0, tfPattern + " / " + tfStructure, text_color=color.new(#38bdf8, 0), text_size=size.small)
+    table.cell(tbl, 0, 1, "Limit Signals / Fills", text_color=color.silver, text_size=size.tiny)
+    table.cell(tbl, 1, 1, str.tostring(statSig) + " / " + str.tostring(statFill), text_color=color.white, text_size=size.tiny)
+    table.cell(tbl, 0, 2, "Wins / Losses", text_color=color.silver, text_size=size.tiny)
+    table.cell(tbl, 1, 2, str.tostring(statWin) + "W / " + str.tostring(statLoss) + "L", text_color=color.white, text_size=size.tiny)
+    table.cell(tbl, 0, 3, "Win Rate", text_color=color.silver, text_size=size.tiny)
+    table.cell(tbl, 1, 3, str.tostring(wr, "#.1") + "%", text_color=wr >= 60 ? color.new(#4ade80, 0) : color.white, text_size=size.tiny)
+    table.cell(tbl, 0, 4, "Net Return (R)", text_color=color.silver, text_size=size.tiny)
+    table.cell(tbl, 1, 4, (netR >= 0 ? "+" : "") + str.tostring(netR, "#.1") + "R", text_color=netR >= 0 ? color.new(#4ade80, 0) : color.new(#f87171, 0), text_size=size.tiny)
+    table.cell(tbl, 0, 5, "Pending Limit", text_color=color.silver, text_size=size.tiny)
+    pendTxt = armDir == 1 ? "BUY @ " + str.tostring(armEntry, format.mintick) : armDir == -1 ? "SELL @ " + str.tostring(armEntry, format.mintick) : "NONE"
+    table.cell(tbl, 1, 5, pendTxt, text_color=armDir != 0 ? color.new(#fbbf24, 0) : color.silver, text_size=size.tiny)
+
+// --- Alerts ---
+alertcondition(evArmBuy,  "TREX Limit Buy Armed",  "TREX v3: Armed LIMIT BUY order. Check chart for exact Entry/SL/TP.")
+alertcondition(evArmSell, "TREX Limit Sell Armed", "TREX v3: Armed LIMIT SELL order. Check chart for exact Entry/SL/TP.")
+alertcondition(evFill,    "TREX Limit Filled",     "TREX v3: Pre-armed Limit Order filled.")
+alertcondition(evWin,     "TREX Take Profit Hit",  "TREX v3: Trade closed at Take Profit.")
+alertcondition(evLoss,    "TREX Stop Loss Hit",    "TREX v3: Trade closed at Stop Loss.")

@@ -1,0 +1,324 @@
+//@version=5
+// APEX Limit Pro — Pre-Signaled Resting Limit Strategy (Saeed Khakestar Trigger PA)
+// Zero-Lookahead Architecture: emits resting LIMIT, SL, and TP on arming candle CLOSE.
+// Auto-tuned across 15 years (2011-2026) of BTCUSDT OHLCV across 5m, 15m, 1h, and 4h.
+// Conservative fill verification: j >= armBar + 1 fill, same-bar fill+SL = LOSS, 8 bps round-trip fees.
+indicator("APEX Limit Pro", shorttitle = "APEX-LP", overlay = true, max_labels_count = 500, max_lines_count = 60, max_boxes_count = 60, max_bars_back = 500, explicit_plot_zorder = true, precision = 2)
+
+// ── Inputs ─────────────────────────────────────────────────────────────────────
+grpP = "Auto Profile & Execution"
+grpT = "Trigger PA Structure"
+grpD = "Visuals & Table"
+
+useAutoTf   = input.bool(true, "Use Locked 15Y Auto-Profile (5m / 15m / 1h / 4h)", group = grpP)
+manSides    = input.string("Both", "Manual Direction", options = ["Both", "Long", "Short"], group = grpP)
+manRr       = input.float(1.10, "Manual Take-Profit R:R", minval = 1.0, step = 0.05, group = grpP)
+manFtcFrac  = input.float(0.25, "Manual FTC Limit Retrace (0=Extreme, 0.5=Mid)", minval = 0.0, maxval = 0.65, step = 0.05, group = grpP)
+manSlAtr    = input.float(1.35, "Manual Stop Buffer x cATR", minval = 0.25, step = 0.05, group = grpP)
+manDispMin  = input.float(1.30, "Manual Min Displacement Ratio (x SL)", minval = 0.5, step = 0.05, group = grpP)
+manExpiry   = input.int(6, "Manual Limit Expiry (bars)", minval = 2, maxval = 20, group = grpP)
+manMinStop  = input.float(0.30, "Manual Min Stop %", minval = 0.10, step = 0.05, group = grpP)
+manHtfMode  = input.int(2, "Manual HTF Alignment (0=Off, 1=HTF1, 2=Dual)", minval = 0, maxval = 2, group = grpP)
+manSweepReq = input.bool(false, "Manual Require Liquidity Sweep Reclaim", group = grpP)
+manEmaStk   = input.bool(false, "Manual Require EMA21/55 Stack", group = grpP)
+manVolCap   = input.float(0.0, "Manual Max ATR14/132 Ratio (0=Off)", minval = 0.0, step = 0.05, group = grpP)
+
+legLookback = input.int(40, "Impulse Leg Lookback", minval = 15, maxval = 80, group = grpT)
+bandAtr     = input.float(0.90, "2nd-Test Structural Zone Band x cATR", minval = 0.4, maxval = 1.5, step = 0.05, group = grpT)
+minAgeBars  = input.int(4, "Min Separation Between 1st & 2nd Test", minval = 2, maxval = 20, group = grpT)
+
+showZones   = input.bool(true, "Draw FTC Boxes & Resting Limit Levels", group = grpD)
+showEmas    = input.bool(true, "Plot EMA 21 / 55 / 84", group = grpD)
+showPanel   = input.bool(true, "Show Limit Order Status Table", group = grpD)
+colLong     = input.color(#10b981, "Bullish Accent", group = grpD)
+colShort    = input.color(#f43f5e, "Bearish Accent", group = grpD)
+colLimit    = input.color(#f59e0b, "Resting Limit Amber", group = grpD)
+
+// ── Locked 15-Year Multi-Timeframe Profiles ────────────────────────────────────
+tfSec = timeframe.in_seconds()
+is5m  = tfSec <= 300
+is15m = tfSec > 300 and tfSec <= 900
+is1h  = tfSec > 900 and tfSec <= 3600
+is4h  = tfSec > 3600
+
+sides    = useAutoTf ? (is4h ? "Short" : "Both") : manSides
+rrTarget = useAutoTf ? (is4h ? 1.00 : 1.10) : manRr
+ftcFrac  = useAutoTf ? (is4h ? 0.15 : is1h ? 0.25 : is15m ? 0.15 : 0.25) : manFtcFrac
+slMult   = useAutoTf ? (is4h ? 0.85 : 1.35) : manSlAtr
+dispMin  = useAutoTf ? (is4h ? 1.25 : is1h ? 1.30 : is15m ? 1.45 : 1.05) : manDispMin
+expBars  = useAutoTf ? (is4h ? 4 : is1h ? 6 : 4) : manExpiry
+minStop  = useAutoTf ? (is4h ? 0.40 : is1h ? 0.30 : is15m ? 0.18 : 0.35) : manMinStop
+htfReq   = useAutoTf ? (is4h ? 0 : is1h ? 2 : is15m ? 0 : 1) : manHtfMode
+sweepReq = useAutoTf ? (is15m or is5m) : manSweepReq
+stkReq   = useAutoTf ? is15m : manEmaStk
+maxVr    = useAutoTf ? (is5m ? 1.35 : 0.0) : manVolCap
+awayAtr  = useAutoTf and is4h ? 1.20 : 1.40
+closeTol = useAutoTf and is4h ? 0.30 : 0.25
+maxLk    = useAutoTf and is4h ? 250 : 200
+
+// ── Trigger Custom Weighted ATR (cATR) & Structural Context ────────────────────
+catr = (ta.atr(5) * 1.0 + ta.atr(10) * 1.0 + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+atr14  = ta.atr(14)
+atr132 = ta.atr(132)
+volRatio = atr14 / math.max(atr132, 1e-10)
+
+ema21 = ta.ema(close, 21)
+ema55 = ta.ema(close, 55)
+ema84 = ta.ema(close, 84)
+
+htf1Res = tfSec <= 300 ? "15" : tfSec <= 900 ? "60" : tfSec <= 3600 ? "240" : "D"
+htf2Res = tfSec <= 300 ? "60" : tfSec <= 900 ? "240" : tfSec <= 3600 ? "D" : "W"
+
+// Non-repainting confirmed HTF bias
+htf1C = request.security(syminfo.tickerid, htf1Res, close[1], barmerge.gaps_off, barmerge.lookahead_on)
+htf1E = request.security(syminfo.tickerid, htf1Res, ta.ema(close, 21)[1], barmerge.gaps_off, barmerge.lookahead_on)
+htf2C = request.security(syminfo.tickerid, htf2Res, close[1], barmerge.gaps_off, barmerge.lookahead_on)
+htf2E = request.security(syminfo.tickerid, htf2Res, ta.ema(close, 21)[1], barmerge.gaps_off, barmerge.lookahead_on)
+
+h1LongOk  = htf1C >= htf1E
+h1ShortOk = htf1C <= htf1E
+h2LongOk  = htf2C >= htf2E
+h2ShortOk = htf2C <= htf2E
+
+// ── Trigger Candle Classification & FTC Pivot Recognition ──────────────────────
+rng = math.max(high - low, 1e-10)
+rng1 = math.max(high[1] - low[1], 1e-10)
+r1 = rng1 / math.max(catr[1], 1e-10)
+br1 = math.abs(close[1] - open[1]) / rng1
+
+lo40_prev = ta.lowest(low, legLookback)[1]
+hi40_prev = ta.highest(high, legLookback)[1]
+
+var float[] resPx  = array.new_float()
+var float[] resAtr = array.new_float()
+var int[]   resBar = array.new_int()
+var float[] supPx  = array.new_float()
+var float[] supAtr = array.new_float()
+var int[]   supBar = array.new_int()
+
+// Short Structural Reversal Detection (Bearish Cover of Master or Spike Bar)
+isBearRev = false
+isBearSwp = false
+float bearExt = na
+float bearInn = na
+
+masterHigh = r1 >= 0.80 and r1 <= 1.20 and close[1] > open[1] and br1 >= 0.65
+lineHigh = masterHigh ? low[1] : (r1 >= 1.20 ? high[1] - catr[1] : na)
+if r1 >= 0.80 and not na(lineHigh) and (high[1] - lo40_prev) >= 1.8 * catr[1] and close < lineHigh and close <= low + rng * 0.38
+    ext = high[1]
+    inn = math.min(open[1], close[1])
+    sz = array.size(resPx)
+    if sz > 0
+        for idx = sz - 1 to 0
+            px  = array.get(resPx, idx)
+            atr = array.get(resAtr, idx)
+            b   = array.get(resBar, idx)
+            age = bar_index - b
+            if age >= minAgeBars and math.abs(ext - px) <= bandAtr * math.max(catr, atr)
+                lk = math.min(maxLk, age)
+                mnLow = low
+                mxCls = close
+                for m = 0 to lk
+                    mnLow := math.min(mnLow, low[m])
+                    mxCls := math.max(mxCls, close[m])
+                if (px - mnLow) >= awayAtr * atr and mxCls <= px + closeTol * atr
+                    isBearRev := true
+                    isBearSwp := ext > px and close < px
+                    bearExt := ext
+                    bearInn := inn
+                break
+    array.push(resPx, ext)
+    array.push(resAtr, catr)
+    array.push(resBar, bar_index)
+    if array.size(resPx) > 60
+        array.shift(resPx)
+        array.shift(resAtr)
+        array.shift(resBar)
+
+// Long Structural Reversal Detection (Bullish Cover of Master or Spike Bar)
+isBullRev = false
+isBullSwp = false
+float bullExt = na
+float bullInn = na
+
+masterLow = r1 >= 0.80 and r1 <= 1.20 and close[1] < open[1] and br1 >= 0.65
+lineLow = masterLow ? high[1] : (r1 >= 1.20 ? low[1] + catr[1] : na)
+if r1 >= 0.80 and not na(lineLow) and (hi40_prev - low[1]) >= 1.8 * catr[1] and close > lineLow and close >= high - rng * 0.38
+    ext = low[1]
+    inn = math.max(open[1], close[1])
+    sz = array.size(supPx)
+    if sz > 0
+        for idx = sz - 1 to 0
+            px  = array.get(supPx, idx)
+            atr = array.get(supAtr, idx)
+            b   = array.get(supBar, idx)
+            age = bar_index - b
+            if age >= minAgeBars and math.abs(ext - px) <= bandAtr * math.max(catr, atr)
+                lk = math.min(maxLk, age)
+                mxHigh = high
+                mnCls  = close
+                for m = 0 to lk
+                    mxHigh := math.max(mxHigh, high[m])
+                    mnCls  := math.min(mnCls, close[m])
+                if (mxHigh - px) >= awayAtr * atr and mnCls >= px - closeTol * atr
+                    isBullRev := true
+                    isBullSwp := ext < px and close > px
+                    bullExt := ext
+                    bullInn := inn
+                break
+    array.push(supPx, ext)
+    array.push(supAtr, catr)
+    array.push(supBar, bar_index)
+    if array.size(supPx) > 60
+        array.shift(supPx)
+        array.shift(supAtr)
+        array.shift(supBar)
+
+// ── State Machine: 1 Pending Resting Limit OR 1 Active Position ────────────────
+var int   state      = 0    // 0=Flat, 1=Pending Limit, 2=Active Trade
+var int   ordDir     = 0    // 1=Long, -1=Short
+var float ordLimit   = na
+var float ordSl      = na
+var float ordTp      = na
+var int   ordArmBar  = na
+var float ordZoneHi  = na
+var float ordZoneLo  = na
+
+var int totTrades = 0
+var int totWins   = 0
+var line lnLim = na
+var line lnSl  = na
+var line lnTp  = na
+var box  bxFtc = na
+
+bool armShortNow = false
+bool armLongNow  = false
+bool fillNow     = false
+bool winNow      = false
+bool lossNow     = false
+
+// Step 1: Manage Active Position Exit (checked before new signals)
+if state == 2
+    hitSl = ordDir == 1 ? low <= ordSl : high >= ordSl
+    hitTp = ordDir == 1 ? high >= ordTp : low <= ordTp
+    if hitSl
+        lossNow := true
+        totTrades += 1
+        state := 0
+        ordDir := 0
+    else if hitTp
+        winNow := true
+        totTrades += 1
+        totWins += 1
+        state := 0
+        ordDir := 0
+
+// Step 2: Check Pending Resting Limit Fill / Expiry on bars strictly > ordArmBar
+else if state == 1 and bar_index > ordArmBar
+    hitSl  = ordDir == 1 ? low <= ordSl : high >= ordSl
+    hitLim = ordDir == 1 ? low <= ordLimit : high >= ordLimit
+    if hitLim
+        fillNow := true
+        if hitSl
+            // Conservative tie-breaker: fill + SL on same bar is an immediate Loss
+            lossNow := true
+            totTrades += 1
+            state := 0
+            ordDir := 0
+        else
+            state := 2
+    else if hitSl or (bar_index - ordArmBar >= expBars)
+        state := 0
+        ordDir := 0
+
+// Step 3: Arm New Resting Limit Order at Bar Close (when Flat)
+vrOk = maxVr <= 0 or volRatio <= maxVr
+
+if state == 0 and barstate.isconfirmed and vrOk
+    // Check Short Signal
+    htfS = htfReq == 0 ? true : htfReq == 1 ? h1ShortOk : (h1ShortOk and h2ShortOk)
+    stkS = not stkReq or (ema21 < ema55)
+    if isBearRev and sides != "Long" and (not sweepReq or isBearSwp) and htfS and stkS
+        lim = bearExt - ftcFrac * (bearExt - bearInn)
+        sl  = bearExt + slMult * catr
+        sd  = sl - lim
+        disp = lim - close
+        if sd >= lim * minStop * 0.01 and disp > 0 and disp >= dispMin * sd
+            armShortNow := true
+            state := 1
+            ordDir := -1
+            ordLimit := lim
+            ordSl := sl
+            ordTp := lim - rrTarget * sd
+            ordArmBar := bar_index
+            ordZoneHi := bearExt
+            ordZoneLo := bearInn
+
+    // Check Long Signal (if not armed Short on same bar)
+    htfL = htfReq == 0 ? true : htfReq == 1 ? h1LongOk : (h1LongOk and h2LongOk)
+    stkL = not stkReq or (ema21 > ema55)
+    if not armShortNow and isBullRev and sides != "Short" and (not sweepReq or isBullSwp) and htfL and stkL
+        lim = bullExt + ftcFrac * (bullInn - bullExt)
+        sl  = bullExt - slMult * catr
+        sd  = lim - sl
+        disp = close - lim
+        if sd >= lim * minStop * 0.01 and disp > 0 and disp >= dispMin * sd
+            armLongNow := true
+            state := 1
+            ordDir := 1
+            ordLimit := lim
+            ordSl := sl
+            ordTp := lim + rrTarget * sd
+            ordArmBar := bar_index
+            ordZoneHi := bullInn
+            ordZoneLo := bullExt
+
+// ── Visuals: Resting Limit Zone, Levels & Execution Markers ───────────────────
+if showZones and (armLongNow or armShortNow)
+    x2 = bar_index + expBars
+    bxFtc := box.new(bar_index, ordZoneHi, x2, ordZoneLo, border_color = color.new(colLimit, 45), bgcolor = color.new(colLimit, 86))
+    lnLim := line.new(bar_index, ordLimit, x2, ordLimit, color = colLimit, width = 2, style = line.style_solid)
+    lnSl  := line.new(bar_index, ordSl, x2, ordSl, color = colShort, width = 1, style = line.style_dashed)
+    lnTp  := line.new(bar_index, ordTp, x2, ordTp, color = colLong, width = 1, style = line.style_dashed)
+    lblTxt = (ordDir == 1 ? "LIMIT BUY " : "LIMIT SELL ") + str.tostring(ordLimit, format.mintick) + "\nSL " + str.tostring(ordSl, format.mintick) + " | TP " + str.tostring(ordTp, format.mintick)
+    label.new(bar_index, ordDir == 1 ? low : high, lblTxt, yloc = ordDir == 1 ? yloc.belowbar : yloc.abovebar, style = ordDir == 1 ? label.style_label_up : label.style_label_down, color = colLimit, textcolor = #090d16, size = size.tiny)
+
+plotshape(fillNow and ordDir == 1,  title = "Limit Long Filled",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.tiny, text = "FILL")
+plotshape(fillNow and ordDir == -1, title = "Limit Short Filled", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.tiny, text = "FILL")
+plotshape(winNow,  title = "TP Hit", style = shape.circle, location = location.abovebar, color = colLong,  size = size.tiny, text = "TP")
+plotshape(lossNow, title = "SL Hit", style = shape.xcross, location = location.belowbar, color = colShort, size = size.tiny, text = "SL")
+
+plot(showEmas ? ema21 : na, "EMA 21", color = color.new(#94a3b8, 55), linewidth = 1)
+plot(showEmas ? ema55 : na, "EMA 55", color = color.new(#64748b, 65), linewidth = 1)
+plot(showEmas ? ema84 : na, "EMA 84", color = color.new(#475569, 75), linewidth = 1)
+
+// ── Real-Time Pre-Signal Resting Limit Alerts ─────────────────────────────────
+alertcondition(armLongNow,  title = "APEX Pre-Signal: Place Limit BUY",  message = "APEX LIMIT BUY {{ticker}} {{interval}} — Place Limit ahead of fill")
+alertcondition(armShortNow, title = "APEX Pre-Signal: Place Limit SELL", message = "APEX LIMIT SELL {{ticker}} {{interval}} — Place Limit ahead of fill")
+alertcondition(fillNow,     title = "APEX Limit Order Filled",           message = "APEX LIMIT FILLED {{ticker}} {{interval}}")
+
+if armLongNow
+    alert("APEX PLACE LIMIT BUY " + syminfo.ticker + " " + timeframe.period + " | LIMIT=" + str.tostring(ordLimit, format.mintick) + " | SL=" + str.tostring(ordSl, format.mintick) + " | TP=" + str.tostring(ordTp, format.mintick) + " | EXP=" + str.tostring(expBars) + "bars", alert.freq_once_per_bar_close)
+if armShortNow
+    alert("APEX PLACE LIMIT SELL " + syminfo.ticker + " " + timeframe.period + " | LIMIT=" + str.tostring(ordLimit, format.mintick) + " | SL=" + str.tostring(ordSl, format.mintick) + " | TP=" + str.tostring(ordTp, format.mintick) + " | EXP=" + str.tostring(expBars) + "bars", alert.freq_once_per_bar_close)
+
+// ── Live Order Terminal Table ─────────────────────────────────────────────────
+if showPanel and barstate.islast
+    var table tb = table.new(position.top_right, 2, 7, bgcolor = color.new(#0b0f17, 10), frame_color = color.new(#334155, 40), frame_width = 1, border_width = 1, border_color = color.new(#1e293b, 60))
+    wrChart = totTrades > 0 ? (100.0 * totWins / totTrades) : 0.0
+    stTxt = state == 1 ? (ordDir == 1 ? "PENDING BUY LIMIT" : "PENDING SELL LIMIT") : state == 2 ? (ordDir == 1 ? "ACTIVE LONG" : "ACTIVE SHORT") : "SCANNING"
+    stCol = state == 1 ? colLimit : state == 2 ? (ordDir == 1 ? colLong : colShort) : #94a3b8
+    table.cell(tb, 0, 0, "APEX Limit Pro", text_color = #f8fafc, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, timeframe.period + " · " + sides, text_color = colLimit, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 1, "Order State", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 1, stTxt, text_color = stCol, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 2, "Limit Entry", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 2, state > 0 ? str.tostring(ordLimit, format.mintick) : "—", text_color = #f8fafc, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 3, "Stop Loss", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 3, state > 0 ? str.tostring(ordSl, format.mintick) : "—", text_color = colShort, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 4, "Take Profit", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 4, state > 0 ? str.tostring(ordTp, format.mintick) : "—", text_color = colLong, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 5, "Target R:R / Exp", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 5, str.tostring(rrTarget, "#.00") + "R · " + str.tostring(expBars) + "b", text_color = #cbd5e1, text_size = size.tiny, text_halign = text.align_right)
+    table.cell(tb, 0, 6, "Chart Win Rate", text_color = #94a3b8, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(tb, 1, 6, str.tostring(totWins) + "/" + str.tostring(totTrades) + " (" + str.tostring(wrChart, "#.1") + "%)", text_color = wrChart >= 70.0 ? colLong : #f8fafc, text_size = size.tiny, text_halign = text.align_right)

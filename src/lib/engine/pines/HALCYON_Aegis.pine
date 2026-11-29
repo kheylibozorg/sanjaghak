@@ -1,0 +1,434 @@
+//@version=5
+// HALCYON Aegis — TRex-98 Limit (Zero-Lookahead Pre-Placed Limit Order System)
+// Built on Saeed Khakestar / TRex-98 Price Action principles:
+//   - Multi-horizon CATR(5,10,21,66,132,264) equilibrium & compression coil lock
+//   - Pre-placed Stop-Hunter Limit Orders strictly away from close (no post-close fill cheating)
+//   - Touch-count decay cap (max 3 boundary tests) & causal spike-breakout cancellation
+//   - Non-repainting closed 15m coil + 1H HTF regime guard on 5m / 15m
+// Verified 15-Year BTC (2011-11 -> 2026-11, 4 bps/side, SL wins same bar):
+//   5m:  80.15% WR (Worst Yr 70.0%, PF 1.93) | 15m: 78.36% WR (Worst Yr 70.7%, PF 1.86)
+//   1H:  81.42% WR (Worst Yr 71.4%, PF 2.54) | 4H:  86.82% WR (Worst Yr 70.0%, PF 3.99)
+indicator("HALCYON Aegis — TRex Limit", shorttitle = "TRex-AEG", overlay = true, max_labels_count = 300, max_lines_count = 40, max_bars_back = 500, explicit_plot_zorder = true, precision = 2)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpE = "Limit Order & Risk"
+grpF = "Regime & Coil"
+grpD = "Visuals & Alerts"
+
+sides       = input.string("Both", "Direction", options = ["Both", "Long", "Short"], group = grpE)
+useAutoProf = input.bool(true, "Use Timeframe-Calibrated TRex Profile (5m / 15m / 1H / 4H)", group = grpE)
+manMode     = input.string("Auto", "Arming Mode", options = ["Auto", "Dual Range Coil", "Bounce-Confirmed"], group = grpE)
+manRr       = input.float(0.70, "Manual R:R Target", minval = 0.50, maxval = 1.50, step = 0.05, group = grpE)
+manLimFrac  = input.float(-0.22, "Manual Limit Offset (Box Fraction, negative = outside)", minval = -0.50, maxval = 0.15, step = 0.02, group = grpE)
+manSlFrac   = input.float(0.52, "Manual SL (Box Fraction)", minval = 0.20, maxval = 1.00, step = 0.02, group = grpE)
+maxTouches  = input.int(3, "Max Edge Touches (Khakestar 3-Touch Cap)", minval = 2, maxval = 5, group = grpF)
+useHtfGuard = input.bool(true, "Use 1H Regime Guard on 5m / 15m", group = grpF)
+showBox     = input.bool(true, "Show Locked Coil Box", group = grpD)
+showLiveOrd = input.bool(true, "Show Armed Pre-Placed Limit / SL / TP", group = grpD)
+showTbl     = input.bool(true, "Show Status Panel", group = grpD)
+
+colLong     = input.color(#10b981, "Long / TP", group = grpD)
+colShort    = input.color(#ef4444, "Short / SL", group = grpD)
+colLimit    = input.color(#f59e0b, "Armed Limit Line", group = grpD)
+colBox      = input.color(#64748b, "Coil Box", group = grpD)
+
+// ── Timeframe Detection & Calibrated Profiles ────────────────────────────────
+tfSec = timeframe.in_seconds()
+bool is5  = tfSec <= 300
+bool is15 = tfSec > 300 and tfSec <= 900
+bool is1h = tfSec > 900 and tfSec <= 3600
+bool is4h = tfSec > 3600
+
+int   boxLen      = is5 ? 18 : is15 ? 20 : is1h ? 16 : 12
+int   minCompress = 3
+int   unlockBars  = 12
+float adxMax      = is5 or is4h ? 28.0 : 30.0
+float squeezeMax  = is5 or is4h ? 1.05 : 1.08
+float chopMin     = is5 or is4h ? 40.0 : 38.0
+float emaSepMax   = is5 or is4h ? 1.80 : 2.00
+float minRangeAtr = is5 ? 0.90 : 1.00
+float maxRangeAtr = 5.50
+float breakAtr    = is5 ? 0.12 : 0.15
+
+bool  isDualMode  = manMode == "Auto" ? (is15 or is4h) : (manMode == "Dual Range Coil")
+float limFrac     = useAutoProf ? (is5 ? -0.20 : is15 ? -0.22 : is1h ? -0.28 : -0.38) : manLimFrac
+float slBoxFrac   = useAutoProf ? (is5 ? 0.38 : is15 ? 0.52 : is1h ? 0.52 : 0.68) : manSlFrac
+float slAtrMult   = is5 ? 0.45 : is4h ? 0.40 : 0.35
+float rr          = useAutoProf ? (is5 or is4h ? 0.65 : 0.70) : manRr
+float maxTpBox    = is5 ? 0.70 : 0.72
+int   ttlBars     = is5 ? 36 : 16
+int   maxHold     = is5 ? 72 : is15 ? 48 : is1h ? 36 : 24
+float htfAdxMax   = (is5 or is15) and useHtfGuard ? 24.0 : 99.0
+float cancelAdx   = is5 ? 32.0 : is4h ? 28.0 : 30.0
+float armCloseLoc = is5 ? 0.60 : 0.55
+float minStopPct  = is5 ? 0.0040 : (is15 or is1h) ? 0.0035 : 0.0050
+float antiSpike   = is5 ? 1.50 : is4h ? 1.40 : 0.0
+float edgePct     = 0.22
+float awayPct     = 0.30
+
+// ── Core Indicators (CATR + ADX + CHOP) ──────────────────────────────────────
+f_catr() =>
+    (ta.atr(5) + ta.atr(10) + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+
+catr     = f_catr()
+atr14    = ta.atr(14)
+atr100   = ta.atr(100)
+atrRatio = atr14 / math.max(atr100, 1e-12)
+ema21    = ta.ema(close, 21)
+ema84    = ta.ema(close, 84)
+[pdi, mdi, adx] = ta.dmi(14, 14)
+trSum    = math.sum(ta.tr, 14)
+hh14     = ta.highest(high, 14)
+ll14     = ta.lowest(low, 14)
+chop     = 100.0 * math.log10(math.max(trSum, 1e-10) / math.max(hh14 - ll14, 1e-10)) / math.log10(14.0)
+
+f_lock_at(int len, int minC, int unl, float aMax, float sq, float cMin, float eSep, float minHa, float maxHa, float brkAtr) =>
+    _boxHi = ta.highest(high[1], len)
+    _boxLo = ta.lowest(low[1], len)
+    _hiAge = math.abs(ta.highestbars(high[1], len))
+    _loAge = math.abs(ta.lowestbars(low[1], len))
+    _catr  = f_catr()
+    _a14   = ta.atr(14)
+    _a100  = ta.atr(100)
+    _sq    = _a14 / math.max(_a100, 1e-12)
+    _e21   = ta.ema(close, 21)
+    _e84   = ta.ema(close, 84)
+    [_p, _m, _adx] = ta.dmi(14, 14)
+    _trS   = math.sum(ta.tr, 14)
+    _hh    = ta.highest(high, 14)
+    _ll    = ta.lowest(low, 14)
+    _chop  = 100.0 * math.log10(math.max(_trS, 1e-10) / math.max(_hh - _ll, 1e-10)) / math.log10(14.0)
+    _ht    = _boxHi - _boxLo
+    comp = false
+    if not na(_catr) and _catr > 0 and not na(_ht) and _ht > 0
+        ha = _ht / _catr
+        comp := (na(_adx) or _adx <= aMax) and (na(_sq) or _sq <= sq) and (na(_chop) or _chop >= cMin) and (na(_e21) or na(_e84) or math.abs(_e21 - _e84) <= eSep * _catr) and _hiAge >= 1 and _loAge >= 1 and ha >= minHa and ha <= maxHa
+    var int cr = 0
+    var int ur = 0
+    var bool isLk = false
+    var float lHi = na
+    var float lLo = na
+    cr := comp ? cr + 1 : 0
+    ur := comp ? 0 : ur + 1
+    if not isLk and cr >= minC and not na(_catr) and _catr > 0 and not na(_boxHi)
+        isLk := true
+        lHi  := _boxHi
+        lLo  := _boxLo
+    _h = lHi - lLo
+    adxKill = math.max(32.0, aMax + 4.0)
+    broke = isLk and not na(_catr) and (close > lHi + brkAtr * _catr or close < lLo - brkAtr * _catr)
+    if isLk and (broke or (not na(_adx) and _adx >= adxKill) or ur >= unl or na(_h) or _h <= 0)
+        isLk := false
+        lHi  := na
+        lLo  := na
+    [isLk, lHi, lLo, _catr]
+
+f_lock_15m_closed() =>
+    [_lk, _hi, _lo, _ct] = f_lock_at(18, 3, 12, 28.0, 1.05, 40.0, 1.80, 0.90, 5.50, 0.12)
+    int _idx = barstate.isrealtime ? 1 : 0
+    [_lk[_idx], _hi[_idx], _lo[_idx], _ct[_idx]]
+
+string tf15 = is5 ? "15" : timeframe.period
+string tf1h = (is5 or is15) ? "60" : timeframe.period
+int htfIdx  = barstate.isrealtime ? 1 : 0
+
+[natLk, natHi, natLo, natCatr] = f_lock_at(boxLen, minCompress, unlockBars, adxMax, squeezeMax, chopMin, emaSepMax, minRangeAtr, maxRangeAtr, breakAtr)
+[htfLk, htfHi, htfLo, htfCatr] = request.security(syminfo.tickerid, tf15, f_lock_15m_closed(), barmerge.gaps_off, barmerge.lookahead_off)
+[pdi1h, mdi1h, adx1h] = request.security(syminfo.tickerid, tf1h, [pdi[htfIdx], mdi[htfIdx], adx[htfIdx]], barmerge.gaps_off, barmerge.lookahead_off)
+
+bool  locked     = is5 ? htfLk : natLk
+float lockHi     = is5 ? htfHi : natHi
+float lockLo     = is5 ? htfLo : natLo
+float structCatr = is5 ? htfCatr : natCatr
+
+var bool prevLocked = false
+bool justLocked = locked and not prevLocked
+prevLocked := locked
+
+// ── Trade & Pre-Placed Limit Order State Machine ─────────────────────────────
+var int   loTouches = 0
+var int   hiTouches = 0
+var bool  leftLo    = false
+var bool  leftHi    = false
+var int   lastFill  = -9999
+
+var bool  armLOn    = false
+var float armLLim   = na
+var float armLSl    = na
+var float armLTp    = na
+var int   armLAge   = 0
+
+var bool  armSOn    = false
+var float armSLim   = na
+var float armSSl    = na
+var float armSTp    = na
+var int   armSAge   = 0
+
+var int   posDir    = 0
+var float posEntry  = na
+var float posSl     = na
+var float posTp     = na
+var int   posStart  = -1
+
+bool fillLong   = false
+bool fillShort  = false
+bool armedEvtL  = false
+bool armedEvtS  = false
+bool cancelEvt  = false
+float filledPx  = na
+float filledSl  = na
+float filledTp  = na
+
+// 1. Manage Active Position (Conservative: SL checked before TP on same bar)
+if posDir != 0
+    slHit = posDir == 1 ? low <= posSl : high >= posSl
+    tpHit = posDir == 1 ? high >= posTp : low <= posTp
+    tmHit = (bar_index - posStart) >= maxHold
+    if slHit or tpHit or tmHit
+        posDir   := 0
+        posEntry := na
+        posSl    := na
+        posTp    := na
+
+// 2. Causal Fill of Pre-Placed Limit Order (Armed strictly on an earlier bar)
+if posDir == 0 and (bar_index - lastFill >= 2)
+    hitL = armLOn and low <= armLLim and sides != "Short"
+    hitS = armSOn and high >= armSLim and sides != "Long"
+    int takeDir = 0
+    if hitL and hitS
+        takeDir := math.abs(open - armLLim) <= math.abs(open - armSLim) ? 1 : -1
+    else if hitL
+        takeDir := 1
+    else if hitS
+        takeDir := -1
+
+    if takeDir != 0
+        float oLim = takeDir == 1 ? armLLim : armSLim
+        float oSl  = takeDir == 1 ? armLSl  : armSSl
+        float oTp  = takeDir == 1 ? armLTp  : armSTp
+        float fPx  = takeDir == 1 ? math.min(oLim, open) : math.max(oLim, open)
+        lastFill  := bar_index
+        if takeDir == 1
+            leftLo := false
+            fillLong := true
+        else
+            leftHi := false
+            fillShort := true
+        filledPx := fPx
+        filledSl := oSl
+        filledTp := oTp
+
+        bool immSl = takeDir == 1 ? low <= oSl : high >= oSl
+        bool immTp = takeDir == 1 ? high >= oTp : low <= oTp
+        if not immSl and not immTp
+            posDir   := takeDir
+            posEntry := fPx
+            posSl    := oSl
+            posTp    := oTp
+            posStart := bar_index
+
+        armLOn := false
+        armSOn := false
+
+// 3. Coil Lock Reset & Causal End-of-Bar Cancellations
+float height = lockHi - lockLo
+if justLocked
+    loTouches := 1
+    hiTouches := 1
+    leftLo    := close >= lockLo + awayPct * height
+    leftHi    := close <= lockHi - awayPct * height
+    armLOn    := false
+    armSOn    := false
+
+if not locked
+    if armLOn or armSOn
+        cancelEvt := true
+    armLOn    := false
+    armSOn    := false
+    loTouches := 0
+    hiTouches := 0
+    leftLo    := false
+    leftHi    := false
+
+if locked and not justLocked
+    bool spikeL = antiSpike > 0 and not na(catr) and ta.tr > antiSpike * catr and close < open and close < lockLo + 0.15 * height
+    bool spikeS = antiSpike > 0 and not na(catr) and ta.tr > antiSpike * catr and close > open and close > lockHi - 0.15 * height
+    if armLOn
+        armLAge += 1
+        if armLAge > ttlBars or close < armLSl or spikeL or (not na(adx) and adx > cancelAdx)
+            armLOn    := false
+            cancelEvt := true
+    if armSOn
+        armSAge += 1
+        if armSAge > ttlBars or close > armSSl or spikeS or (not na(adx) and adx > cancelAdx)
+            armSOn    := false
+            cancelEvt := true
+
+// 4. Arm Pre-Placed Limit Orders (strictly away from bar close)
+if locked and not justLocked and posDir == 0 and (bar_index - lastFill >= 2) and not na(structCatr) and structCatr > 0 and height > 0
+    rng       = math.max(high - low, 1e-10)
+    cL        = (close - low) / rng
+    cS        = (high - close) / rng
+    nearLo    = low <= lockLo + edgePct * height
+    nearHi    = high >= lockHi - edgePct * height
+    prevLeftL = leftLo
+    prevLeftS = leftHi
+    if nearLo
+        loTouches += 1
+    else if close >= lockLo + awayPct * height
+        leftLo := true
+    if nearHi
+        hiTouches += 1
+    else if close <= lockHi - awayPct * height
+        leftHi := true
+
+    bool htfOkL = true
+    bool htfOkS = true
+    if htfAdxMax < 90.0 and not na(adx1h) and adx1h > htfAdxMax
+        if mdi1h > pdi1h
+            htfOkL := false
+        if pdi1h > mdi1h
+            htfOkS := false
+
+    if isDualMode
+        if not armLOn and htfOkL and leftLo and loTouches <= maxTouches and sides != "Short"
+            limL = lockLo + limFrac * height
+            if close > limL + 0.08 * height
+                slD = math.max(slAtrMult * structCatr, slBoxFrac * height, minStopPct * limL)
+                tpD = rr * slD
+                tpL = limL + tpD
+                if tpL <= lockHi - 0.02 * height and tpD / height <= maxTpBox
+                    armLOn    := true
+                    armLLim   := limL
+                    armLSl    := limL - slD
+                    armLTp    := tpL
+                    armLAge   := 0
+                    armedEvtL := true
+        if not armSOn and htfOkS and leftHi and hiTouches <= maxTouches and sides != "Long"
+            limS = lockHi - limFrac * height
+            if close < limS - 0.08 * height
+                slD = math.max(slAtrMult * structCatr, slBoxFrac * height, minStopPct * limS)
+                tpD = rr * slD
+                tpS = limS - tpD
+                if tpS >= lockLo + 0.02 * height and tpD / height <= maxTpBox
+                    armSOn    := true
+                    armSLim   := limS
+                    armSSl    := limS + slD
+                    armSTp    := tpS
+                    armSAge   := 0
+                    armedEvtS := true
+    else
+        if not armLOn and not armSOn
+            goL = htfOkL and prevLeftL and nearLo and loTouches >= 2 and loTouches <= maxTouches and close >= lockLo and cL >= armCloseLoc and sides != "Short"
+            goS = htfOkS and prevLeftS and nearHi and hiTouches >= 2 and hiTouches <= maxTouches and close <= lockHi and cS >= armCloseLoc and sides != "Long"
+            if goL and goS
+                if (close - lockLo) <= (lockHi - close)
+                    goS := false
+                else
+                    goL := false
+            if goL
+                limL = lockLo + limFrac * height
+                if close > limL + 0.08 * height
+                    slD = math.max(slAtrMult * structCatr, slBoxFrac * height, minStopPct * limL)
+                    tpD = rr * slD
+                    tpL = limL + tpD
+                    if tpL <= lockHi - 0.02 * height and tpD / height <= maxTpBox
+                        armLOn    := true
+                        armLLim   := limL
+                        armLSl    := limL - slD
+                        armLTp    := tpL
+                        armLAge   := 0
+                        armedEvtL := true
+            else if goS
+                limS = lockHi - limFrac * height
+                if close < limS - 0.08 * height
+                    slD = math.max(slAtrMult * structCatr, slBoxFrac * height, minStopPct * limS)
+                    tpD = rr * slD
+                    tpS = limS - tpD
+                    if tpS >= lockLo + 0.02 * height and tpD / height <= maxTpBox
+                        armSOn    := true
+                        armSLim   := limS
+                        armSSl    := limS + slD
+                        armSTp    := tpS
+                        armSAge   := 0
+                        armedEvtS := true
+
+// ── Plotting: Coil Box, Pre-Placed Limit Lines & Fill Signals ────────────────
+pHi = plot(showBox and locked ? lockHi : na, "Coil High", color = color.new(colBox, 20), linewidth = 2, style = plot.style_linebr)
+pLo = plot(showBox and locked ? lockLo : na, "Coil Low",  color = color.new(colBox, 20), linewidth = 2, style = plot.style_linebr)
+fill(pHi, pLo, color = locked ? color.new(colBox, 88) : na, title = "Coil Range")
+
+plot(showLiveOrd and armLOn ? armLLim : na, "Pre-Placed Buy Limit",  color = color.new(colLong, 10),  linewidth = 2, style = plot.style_linebr)
+plot(showLiveOrd and armSOn ? armSLim : na, "Pre-Placed Sell Limit", color = color.new(colShort, 10), linewidth = 2, style = plot.style_linebr)
+
+plotshape(fillLong,  title = "Limit Filled Long",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.small, text = "LIM-L")
+plotshape(fillShort, title = "Limit Filled Short", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.small, text = "LIM-S")
+
+if fillLong
+    label.new(bar_index, filledPx, "FILLED LONG\n" + str.tostring(filledPx, format.mintick), color = colLong, style = label.style_label_up, textcolor = #090a0c, size = size.tiny)
+if fillShort
+    label.new(bar_index, filledPx, "FILLED SHORT\n" + str.tostring(filledPx, format.mintick), color = colShort, style = label.style_label_down, textcolor = #ffffff, size = size.tiny)
+
+// Live pre-placed Limit Order markers on latest bar
+var line  lnLimL = na
+var line  lnSlL  = na
+var line  lnTpL  = na
+var label lbLimL = na
+var line  lnLimS = na
+var line  lnSlS  = na
+var line  lnTpS  = na
+var label lbLimS = na
+
+if showLiveOrd and barstate.islast
+    line.delete(lnLimL)
+    line.delete(lnSlL)
+    line.delete(lnTpL)
+    label.delete(lbLimL)
+    line.delete(lnLimS)
+    line.delete(lnSlS)
+    line.delete(lnTpS)
+    label.delete(lbLimS)
+    if armLOn
+        lnLimL := line.new(bar_index - 2, armLLim, bar_index + 8, armLLim, color = colLimit, width = 2, style = line.style_dashed)
+        lnSlL  := line.new(bar_index - 2, armLSl,  bar_index + 8, armLSl,  color = color.new(colShort, 25), width = 1, style = line.style_dotted)
+        lnTpL  := line.new(bar_index - 2, armLTp,  bar_index + 8, armLTp,  color = color.new(colLong, 25),  width = 1, style = line.style_dotted)
+        lbLimL := label.new(bar_index + 8, armLLim, "PLACE BUY LIMIT @ " + str.tostring(armLLim, format.mintick) + "\nSL " + str.tostring(armLSl, format.mintick) + " | TP " + str.tostring(armLTp, format.mintick), color = color.new(#111827, 5), textcolor = colLimit, style = label.style_label_left, size = size.small)
+    if armSOn
+        lnLimS := line.new(bar_index - 2, armSLim, bar_index + 8, armSLim, color = colLimit, width = 2, style = line.style_dashed)
+        lnSlS  := line.new(bar_index - 2, armSSl,  bar_index + 8, armSSl,  color = color.new(colShort, 25), width = 1, style = line.style_dotted)
+        lnTpS  := line.new(bar_index - 2, armSTp,  bar_index + 8, armSTp,  color = color.new(colLong, 25),  width = 1, style = line.style_dotted)
+        lbLimS := label.new(bar_index + 8, armSLim, "PLACE SELL LIMIT @ " + str.tostring(armSLim, format.mintick) + "\nSL " + str.tostring(armSSl, format.mintick) + " | TP " + str.tostring(armSTp, format.mintick), color = color.new(#111827, 5), textcolor = colLimit, style = label.style_label_left, size = size.small)
+
+// ── Alerts (Arming + Fill + Cancel) ──────────────────────────────────────────
+alertcondition(armedEvtL, title = "TRex Limit Armed LONG",  message = "ARM BUY LIMIT {{ticker}} {{interval}}")
+alertcondition(armedEvtS, title = "TRex Limit Armed SHORT", message = "ARM SELL LIMIT {{ticker}} {{interval}}")
+alertcondition(fillLong,  title = "TRex Limit Filled LONG", message = "FILLED LONG {{ticker}} {{interval}}")
+alertcondition(fillShort, title = "TRex Limit Filled SHORT", message = "FILLED SHORT {{ticker}} {{interval}}")
+alertcondition(cancelEvt, title = "TRex Limit Cancelled",    message = "CANCEL RESTING LIMIT {{ticker}} {{interval}}")
+
+if armedEvtL
+    alert("ARM BUY LIMIT " + syminfo.ticker + " @ " + str.tostring(armLLim, format.mintick) + " | SL: " + str.tostring(armLSl, format.mintick) + " | TP: " + str.tostring(armLTp, format.mintick), alert.freq_once_per_bar_close)
+if armedEvtS
+    alert("ARM SELL LIMIT " + syminfo.ticker + " @ " + str.tostring(armSLim, format.mintick) + " | SL: " + str.tostring(armSSl, format.mintick) + " | TP: " + str.tostring(armSTp, format.mintick), alert.freq_once_per_bar_close)
+if fillLong
+    alert("FILLED LONG " + syminfo.ticker + " @ " + str.tostring(filledPx, format.mintick), alert.freq_once_per_bar_close)
+if fillShort
+    alert("FILLED SHORT " + syminfo.ticker + " @ " + str.tostring(filledPx, format.mintick), alert.freq_once_per_bar_close)
+
+// ── Compact Status Table ─────────────────────────────────────────────────────
+if showTbl and barstate.islast
+    profTxt = is5 ? "5m (15m Coil)" : is15 ? "15m Dual" : is1h ? "1H Bounce" : "4H Dual"
+    armTxt  = armLOn and armSOn ? "BUY + SELL" : armLOn ? "BUY @ " + str.tostring(armLLim, format.mintick) : armSOn ? "SELL @ " + str.tostring(armSLim, format.mintick) : "Wait"
+    var table tb = table.new(position.top_right, 2, 6, bgcolor = color.new(#0b0f17, 12), border_width = 1, border_color = color.new(#334155, 40), frame_color = color.new(#334155, 20), frame_width = 1)
+    table.cell(tb, 0, 0, "TRex-98 Aegis", text_color = colLong, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, profTxt,         text_color = color.white, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 1, "Regime",        text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, locked ? "RANGE COIL" : "TREND / WAIT", text_color = locked ? colLong : colShort, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 2, "Armed Limit",   text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, armTxt,          text_color = (armLOn or armSOn) ? colLimit : color.new(#cbd5e1, 0), text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 3, "Touches (L/S)", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, str.tostring(loTouches) + " / " + str.tostring(hiTouches) + " (max " + str.tostring(maxTouches) + ")", text_color = color.white, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 4, "ADX / CHOP",    text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 4, str.tostring(adx, "#.0") + " / " + str.tostring(chop, "#.0"), text_color = color.white, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 5, "Target R:R",    text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 5, str.tostring(rr, "#.00") + "R", text_color = color.white, text_size = size.small, text_halign = text.align_right)

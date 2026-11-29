@@ -1,0 +1,189 @@
+//@version=5
+// HALCYON Limit v2 — Trigger Price Action Pre-Armed Range Limit Engine
+// Built for sideways/compression markets across 5m, 15m, 1H, and 4H timeframes.
+// Core upgrades over HALCYON Coil v1:
+// 1. Pre-Armed Resting Limit Order (BUY LIMIT / SELL LIMIT) plotted on bar close BEFORE fill.
+// 2. Anti-Knife Guard (TR <= 1.7*cATR & Body <= 1.2*cATR) prevents catching falling knives.
+// 3. Hover Cancellation ("درجا زدن پشت سطح"): cancels resting limit if price stalls at edge.
+// 4. Scaled TP1 (+0.45R, 70% close -> move SL to exact Break-Even 0.0R) + TP2 (+1.30R, 30% runner).
+// 5. Strict zero-lookahead bot webhook JSON payloads (PLACE_LIMIT / FILL / CANCEL).
+indicator("HALCYON Limit v2", shorttitle = "HALCYON L2", overlay = true, max_labels_count = 300, max_lines_count = 40, max_bars_back = 500, explicit_plot_zorder = true, precision = 2)
+
+// ── Inputs ───────────────────────────────────────────────────────────────────
+grpE = "1. Limit Entry & Risk"
+grpC = "2. Range Compression & Trigger PA"
+grpD = "3. Display & Webhook Bot"
+
+profile     = input.string("Auto", "Timeframe Profile", options = ["Auto", "5m", "15m", "1H", "4H", "Custom"], group = grpE)
+sides       = input.string("Both", "Direction", options = ["Both", "Long", "Short"], group = grpE)
+tp1R        = input.float(0.45, "TP1 R (70% close -> BE)", minval = 0.2, step = 0.05, group = grpE)
+tp2R        = input.float(1.30, "TP2 R (30% runner)", minval = 0.5, step = 0.05, group = grpE)
+tp1Frac     = input.float(0.70, "TP1 Close Fraction", minval = 0.1, maxval = 1.0, step = 0.05, group = grpE)
+beOffsetR   = input.float(0.00, "SL Move After TP1 (R)", step = 0.05, group = grpE)
+cooldownBars= input.int(4, "Cooldown Bars After Fill", minval = 0, group = grpE)
+minStopPct  = input.float(0.18, "Min Stop % of Price", minval = 0.02, step = 0.02, group = grpE) / 100.0
+maxFeeRatio = input.float(0.20, "Max Roundtrip Fee / Risk (2bps/side)", step = 0.02, group = grpE)
+feeBpsSide  = input.float(2.0, "Limit Maker Fee (bps/side)", step = 0.5, group = grpE)
+
+boxLenIn    = input.int(20, "Custom Box Length", minval = 8, maxval = 48, group = grpC)
+sweepIn     = input.float(0.25, "Custom Sweep x cATR", step = 0.05, group = grpC)
+slAtrIn     = input.float(1.60, "Custom Stop x cATR", step = 0.10, group = grpC)
+rsiExtIn    = input.float(35.0, "Custom RSI Exhaustion", step = 1.0, group = grpC)
+hoverMaxIn  = input.int(2, "Custom Max Hover Bars", minval = 0, maxval = 8, group = grpC)
+
+adxMax      = input.float(24.0, "ADX Max (Range Ceiling)", step = 1.0, group = grpC)
+chopMin     = input.float(45.0, "Choppiness Min", step = 1.0, group = grpC)
+atrSqMax    = input.float(0.96, "ATR14 / ATR100 Max", step = 0.02, group = grpC)
+maxPrevTr   = input.float(1.70, "Anti-Knife TR x cATR Max", step = 0.1, group = grpC)
+maxBodyAtr  = input.float(1.20, "Anti-Knife Body x cATR Max", step = 0.1, group = grpC)
+emaSepMax   = input.float(1.50, "Max |EMA21-EMA84| x cATR", step = 0.1, group = grpC)
+slopeMax    = input.float(0.90, "Max EMA84 Slope x cATR", step = 0.1, group = grpC)
+minBoxAtr   = input.float(1.10, "Min Box Height x cATR", step = 0.1, group = grpC)
+maxBoxAtr   = input.float(4.80, "Max Box Height x cATR", step = 0.1, group = grpC)
+useEma200   = input.bool(true, "Align With Macro EMA200", group = grpC)
+
+showBox     = input.bool(true, "Show Range Box", group = grpD)
+showLevels  = input.bool(true, "Show Pre-Armed Limit / SL / TP Lines", group = grpD)
+showTbl     = input.bool(true, "Show Bot Status Table", group = grpD)
+colLong     = input.color(#34a87a, "Long Limit", group = grpD)
+colShort    = input.color(#d45b4b, "Short Limit", group = grpD)
+colWarn     = input.color(#d99b38, "Armed Level", group = grpD)
+colBox      = input.color(#78879d, "Range Box", group = grpD)
+
+// ── Profile Resolution ───────────────────────────────────────────────────────
+tfSec = timeframe.in_seconds()
+prof = profile == "Auto" ? (tfSec <= 300 ? "5m" : tfSec <= 900 ? "15m" : tfSec <= 3600 ? "1H" : "4H") : profile
+
+int   boxLen   = prof == "5m" ? 32 : prof == "15m" ? 20 : prof == "1H" ? 20 : prof == "4H" ? 14 : boxLenIn
+float sweepAtr = prof == "5m" ? 0.25 : prof == "15m" ? 0.15 : prof == "1H" ? 0.25 : prof == "4H" ? 0.35 : sweepIn
+float slAtr    = prof == "5m" ? 2.00 : prof == "15m" ? 1.60 : prof == "1H" ? 1.60 : prof == "4H" ? 2.00 : slAtrIn
+float rsiExt   = prof == "5m" ? 39.0 : prof == "15m" ? 35.0 : prof == "1H" ? 35.0 : prof == "4H" ? 39.0 : rsiExtIn
+int   hoverMax = prof == "5m" ? 1    : prof == "15m" ? 2    : prof == "1H" ? 2    : prof == "4H" ? 1    : hoverMaxIn
+
+// ── Multi-Horizon Trigger PA Indicators ──────────────────────────────────────
+catr = (ta.atr(5) + ta.atr(10) + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+atr14 = ta.atr(14)
+atr100 = ta.atr(100)
+atrRatio = atr14 / math.max(atr100, 1e-12)
+ema21 = ta.ema(close, 21)
+ema84 = ta.ema(close, 84)
+ema200 = ta.ema(close, 200)
+rsi = ta.rsi(close, 14)
+[_, _, adx] = ta.dmi(14, 14)
+
+trSum = math.sum(ta.tr, 14)
+hh14 = ta.highest(high, 14)
+ll14 = ta.lowest(low, 14)
+chop = 100.0 * math.log10(math.max(trSum, 1e-10) / math.max(hh14 - ll14, 1e-10)) / math.log10(14)
+
+boxHi = ta.highest(high, boxLen)
+boxLo = ta.lowest(low, boxLen)
+boxHt = boxHi - boxLo
+
+// Hover count ("درجا زدن پشت سطح") on closed bar
+int hovL = 0
+int hovS = 0
+for k = 0 to 3
+    if low[k] <= boxLo + 0.10 * boxHt and close[k] <= boxLo + 0.25 * boxHt
+        hovL += 1
+    if high[k] >= boxHi - 0.10 * boxHt and close[k] >= boxHi - 0.25 * boxHt
+        hovS += 1
+
+// ── Evaluate Closed Bar Conditions (for NEXT bar resting Limit) ──────────────
+slope84 = not na(catr) and catr > 0 ? math.abs(ema84 - ema84[12]) / catr : 99.0
+regimeOk = not na(catr) and catr > 0 and adx <= adxMax and chop >= chopMin and atrRatio <= atrSqMax and
+           ta.tr <= maxPrevTr * catr and math.abs(close - open) <= maxBodyAtr * catr and
+           math.abs(ema21 - ema84) <= emaSepMax * catr and slope84 <= slopeMax and
+           boxHt >= minBoxAtr * catr and boxHt <= maxBoxAtr * catr
+
+limL = boxLo - sweepAtr * catr
+limS = boxHi + sweepAtr * catr
+slDist = not na(catr) ? math.max(slAtr * catr, minStopPct * close) : na
+feeOk = not na(slDist) and slDist > 0 and ((2.0 * feeBpsSide / 10000.0) * close / slDist) <= maxFeeRatio
+
+emaOkL = not useEma200 or close >= ema200
+emaOkS = not useEma200 or close <= ema200
+
+armLongNext  = regimeOk and feeOk and sides != "Short" and hovL <= hoverMax and emaOkL and rsi <= rsiExt and close > limL + 0.08 * catr
+armShortNext = regimeOk and feeOk and sides != "Long"  and hovS <= hoverMax and emaOkS and rsi >= (100.0 - rsiExt) and close < limS - 0.08 * catr
+
+// ── Zero-Lookahead Limit Fill Detection on Bar i using Bar[1] Armed Levels ──
+var int lastFillBar = -9999
+canFill = bar_index - lastFillBar >= cooldownBars
+
+fillLong  = canFill and armLongNext[1]  and low <= limL[1]  and open > limL[1]
+fillShort = canFill and armShortNext[1] and high >= limS[1] and open < limS[1]
+
+if fillLong or fillShort
+    lastFillBar := bar_index
+
+float filledPx  = fillLong ? limL[1] : fillShort ? limS[1] : na
+float filledSl  = fillLong ? limL[1] - slDist[1] : fillShort ? limS[1] + slDist[1] : na
+float filledTp1 = fillLong ? limL[1] + tp1R * slDist[1] : fillShort ? limS[1] - tp1R * slDist[1] : na
+float filledTp2 = fillLong ? limL[1] + tp2R * slDist[1] : fillShort ? limS[1] - tp2R * slDist[1] : na
+
+// ── Visual Plots (Pre-Armed Resting Limit + Range Box + Fills) ─────────────
+pHi = plot(showBox ? boxHi : na, "Box High", color = color.new(colBox, 55), linewidth = 1)
+pLo = plot(showBox ? boxLo : na, "Box Low",  color = color.new(colBox, 55), linewidth = 1)
+fill(pHi, pLo, color = regimeOk ? color.new(colBox, 88) : color.new(colBox, 96), title = "Range Compression Zone")
+
+plot(armLongNext  ? limL : na, "Pre-Armed BUY LIMIT",  color = colLong,  style = plot.style_linebr, linewidth = 2)
+plot(armShortNext ? limS : na, "Pre-Armed SELL LIMIT", color = colShort, style = plot.style_linebr, linewidth = 2)
+
+plotshape(fillLong,  title = "Filled Long Limit",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.small, text = "LIM L")
+plotshape(fillShort, title = "Filled Short Limit", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.small, text = "LIM S")
+
+var line lnLimit = na
+var line lnSl    = na
+var line lnTp1   = na
+var line lnTp2   = na
+var label lbLim  = na
+
+if showLevels and barstate.islast
+    line.delete(lnLimit), line.delete(lnSl), line.delete(lnTp1), line.delete(lnTp2), label.delete(lbLim)
+    if armLongNext or armShortNext
+        isL = armLongNext
+        px  = isL ? limL : limS
+        slP = isL ? px - slDist : px + slDist
+        t1P = isL ? px + tp1R * slDist : px - tp1R * slDist
+        t2P = isL ? px + tp2R * slDist : px - tp2R * slDist
+        cMain = isL ? colLong : colShort
+        lnLimit := line.new(bar_index, px, bar_index + 8, px, color = colWarn, width = 2, style = line.style_dashed)
+        lnSl    := line.new(bar_index, slP, bar_index + 8, slP, color = colShort, width = 1, style = line.style_dotted)
+        lnTp1   := line.new(bar_index, t1P, bar_index + 8, t1P, color = colLong, width = 1, style = line.style_dotted)
+        lnTp2   := line.new(bar_index, t2P, bar_index + 8, t2P, color = colLong, width = 2, style = line.style_dotted)
+        lbLim   := label.new(bar_index + 8, px, (isL ? "BUY LIMIT " : "SELL LIMIT ") + str.tostring(px, format.mintick), color = colWarn, textcolor = #0b0e13, style = label.style_label_left, size = size.small)
+
+// ── Bot Alerts (JSON Webhook Ready) ──────────────────────────────────────────
+alertcondition(armLongNext,  title = "ARM BUY LIMIT",  message = '{"action":"PLACE_LIMIT","side":"LONG","price":{{plot("Pre-Armed BUY LIMIT")}}}')
+alertcondition(armShortNext, title = "ARM SELL LIMIT", message = '{"action":"PLACE_LIMIT","side":"SHORT","price":{{plot("Pre-Armed SELL LIMIT")}}}')
+alertcondition(fillLong,     title = "LIMIT LONG FILLED",  message = '{"action":"FILLED","side":"LONG"}')
+alertcondition(fillShort,    title = "LIMIT SHORT FILLED", message = '{"action":"FILLED","side":"SHORT"}')
+
+if (armLongNext or armShortNext) and barstate.isconfirmed
+    isL = armLongNext
+    px  = isL ? limL : limS
+    slP = isL ? px - slDist : px + slDist
+    t1P = isL ? px + tp1R * slDist : px - tp1R * slDist
+    t2P = isL ? px + tp2R * slDist : px - tp2R * slDist
+    payload = '{"action":"PLACE_LIMIT","tf":"' + prof + '","symbol":"' + syminfo.ticker + '","side":"' + (isL ? "LONG" : "SHORT") + '","limit":' + str.tostring(px, format.mintick) + ',"sl":' + str.tostring(slP, format.mintick) + ',"tp1":' + str.tostring(t1P, format.mintick) + ',"tp2":' + str.tostring(t2P, format.mintick) + ',"tp1Frac":' + str.tostring(tp1Frac) + ',"beR":' + str.tostring(beOffsetR) + '}'
+    alert(payload, alert.freq_once_per_bar_close)
+
+// ── Status Table ─────────────────────────────────────────────────────────────
+if showTbl and barstate.islast
+    var table tb = table.new(position.top_right, 2, 7, bgcolor = color.new(#0b0e13, 12), border_width = 1, border_color = #1e2532)
+    table.cell(tb, 0, 0, "HALCYON L2", text_color = colLong, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, prof, text_color = #e6ecf2, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 1, "Regime", text_color = #8896ab, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, regimeOk ? "RANGE COIL" : "SIT OUT", text_color = regimeOk ? colLong : colShort, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 2, "ADX / CHOP", text_color = #8896ab, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, str.tostring(adx, "#.1") + " / " + str.tostring(chop, "#.1"), text_color = #e6ecf2, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 3, "RSI (14)", text_color = #8896ab, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, str.tostring(rsi, "#.1"), text_color = #e6ecf2, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 4, "Next Bar Limit", text_color = #8896ab, text_size = size.small, text_halign = text.align_left)
+    limTxt = armLongNext ? "BUY @ " + str.tostring(limL, format.mintick) : armShortNext ? "SELL @ " + str.tostring(limS, format.mintick) : "NONE"
+    table.cell(tb, 1, 4, limTxt, text_color = armLongNext ? colLong : armShortNext ? colShort : #8896ab, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 5, "Hover L / S", text_color = #8896ab, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 5, str.tostring(hovL) + " / " + str.tostring(hovS) + " (max " + str.tostring(hoverMax) + ")", text_color = #e6ecf2, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 6, "TP1->BE / TP2", text_color = #8896ab, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 6, str.tostring(tp1R) + "R(70%) / " + str.tostring(tp2R) + "R", text_color = #e6ecf2, text_size = size.small, text_halign = text.align_right)

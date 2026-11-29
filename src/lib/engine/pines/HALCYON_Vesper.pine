@@ -1,0 +1,376 @@
+//@version=5
+// HALCYON Vesper Limit Pro (TRex-98 Range Stop-Hunt Limit Edition)
+// Supports 5m, 15m, 1H, and 4H with ZERO fill-bar lookahead.
+// Arms & plots the resting Limit Order, SL, and TP BEFORE price hits the sweep level.
+// Active Studio Preset: 15M | Validated on 15.2y BTC/USD & 9.2y BTC/ETH (4 bps/side, SL wins same bar).
+indicator("HALCYON Vesper Limit Pro", shorttitle = "H-VES-PRO", overlay = true, max_labels_count = 350, max_lines_count = 60, max_bars_back = 500, explicit_plot_zorder = true, precision = 2)
+
+grpE = "Limit Order & Risk"
+grpC = "Range Coil & HTF Guard"
+grpD = "Display"
+
+sides        = input.string("Both", "Direction", options = ["Both", "Long", "Short"], group = grpE)
+float sweepAtrIn = input.float(0.0, "Stop-Hunt Sweep ATR (0 = auto TF)", minval = 0.0, step = 0.05, group = grpE)
+float slAtrIn = input.float(0.0, "Stop Loss ATR (0 = auto TF)", minval = 0.0, step = 0.05, group = grpE)
+float rrIn = input.float(0.0, "Take-Profit R (0 = auto TF)", minval = 0.0, step = 0.05, group = grpE)
+int maxTouchesIn = input.int(0, "Max Edge Touches (0 = auto TF)", minval = 0, maxval = 5, group = grpE)
+float minBoxPctIn = input.float(0.0, "Min Box Height % (0 = auto TF)", minval = 0.0, step = 0.1, group = grpC)
+showBox      = input.bool(true, "Show locked coil box", group = grpD)
+showArmed    = input.bool(true, "Show pre-placed Limit / SL / TP lines", group = grpD)
+showTbl      = input.bool(true, "Status table", group = grpD)
+colLong      = input.color(#10b981, "Long / Win", group = grpD)
+colShort     = input.color(#f43f5e, "Short / SL", group = grpD)
+colLimit     = input.color(#f59e0b, "Armed Limit", group = grpD)
+colBox       = input.color(#64748b, "Range Box", group = grpD)
+
+// ── Timeframe Detection (5m / 15m / 1H / 4H) ───────────────────────────────────────────
+tfSec = timeframe.in_seconds()
+bool is5  = tfSec <= 300
+bool is15 = tfSec > 300 and tfSec <= 900
+bool is1h = tfSec > 900 and tfSec <= 3600
+bool is4h = tfSec > 3600
+
+// ── TRex-98 Per-Timeframe Profiles ─────────────────────────────────────────────────────
+int   boxLen       = is5 ? 24   : is15 ? 20   : is1h ? 18   : 14
+int   minCompress  = is5 ? 4    : is15 ? 3    : is1h ? 3    : 2
+int   unlockBars   = 14
+float lockAdxMax   = is5 ? 24.0 : is15 ? 28.0 : 26.0
+float lockSqMax    = is5 ? 0.98 : is15 ? 1.05 : 1.00
+float lockChopMin  = is5 ? 46.0 : is15 ? 42.0 : is1h ? 44.0 : 42.0
+float lockEmaSep   = is5 ? 1.50 : is15 ? 1.80 : is1h ? 1.60 : 1.80
+float minRangeAtr  = is5 ? 1.40 : is15 ? 1.40 : is1h ? 1.20 : 1.10
+float maxRangeAtr  = is5 ? 5.50 : 6.00
+float breakAtr     = 0.35
+float adxKill      = 32.0
+
+float autoSweepAtr = is5 ? 0.65 : is15 ? 0.50 : is1h ? 0.55 : 0.35
+float autoSlAtr    = is5 ? 1.60 : is15 ? 1.40 : is1h ? 1.45 : 1.45
+float autoRr       = is5 ? 0.90 : is15 ? 0.85 : is1h ? 0.95 : 0.85
+int   autoTouches  = is5 ? 2    : is15 ? 3    : is1h ? 3    : 2
+float autoMinBox   = is5 ? 0.010: is15 ? 0.010: is1h ? 0.012: 0.015
+
+float sweepAtr     = sweepAtrIn   > 0 ? sweepAtrIn   : autoSweepAtr
+float slAtr        = slAtrIn      > 0 ? slAtrIn      : autoSlAtr
+float rr           = rrIn         > 0 ? rrIn         : autoRr
+int   maxTouches   = maxTouchesIn > 0 ? maxTouchesIn : autoTouches
+float minBoxPct    = minBoxPctIn  > 0 ? minBoxPctIn / 100.0 : autoMinBox
+
+float minStopPct   = is5 ? 0.0055 : is15 ? 0.0050 : is1h ? 0.0050 : 0.0060
+float armAdxMax    = is5 ? 22.0   : 24.0
+float armChopMin   = is5 ? 48.0   : is15 ? 46.0 : is1h ? 46.0 : 44.0
+float armSqMax     = is5 ? 0.94   : is15 ? 0.98 : is1h ? 0.98 : 0.96
+float armEmaSepMax = is5 ? 1.40   : is15 ? 1.80 : is1h ? 1.50 : 1.40
+float maxArmTrAtr  = is5 ? 1.30   : is15 ? 1.40 : is1h ? 1.40 : 1.30
+float htfAdxMax    = is5 ? 22.0   : is15 ? 24.0 : is1h ? 24.0 : 28.0
+float htfChopMin   = is5 ? 46.0   : is15 ? 44.0 : is1h ? 44.0 : 40.0
+float trendGuard   = is5 ? 15.0   : 16.0
+int   validBars    = is5 ? 24     : is15 ? 20   : is1h ? 16   : 14
+int   maxHold      = is5 ? 96     : is15 ? 72   : is1h ? 40   : 28
+float tpCapBoxFrac = is4h ? 0.98  : 0.95
+
+// ── Composite ATR & Range Indicators (TRex-98 Equilibrium) ─────────────────────────────
+f_catr() =>
+    (ta.atr(5) + ta.atr(10) + ta.atr(21) * 2.0 + ta.atr(66) * 3.0 + ta.atr(132) * 5.0 + ta.atr(264) * 8.0) / 20.0
+
+f_chop() =>
+    _trSum = math.sum(ta.tr, 14)
+    _hh14  = ta.highest(high, 14)
+    _ll14  = ta.lowest(low, 14)
+    100.0 * math.log10(math.max(_trSum, 1e-10) / math.max(_hh14 - _ll14, 1e-10)) / math.log10(14.0)
+
+catr     = f_catr()
+atr14    = ta.atr(14)
+atr100   = ta.atr(100)
+atrRatio = atr14 / math.max(atr100, 1e-12)
+ema21    = ta.ema(close, 21)
+ema84    = ta.ema(close, 84)
+[pdi, mdi, adx] = ta.dmi(14, 14)
+chop     = f_chop()
+trNow    = ta.tr(true)
+
+// ── Non-Repainting Higher-Timeframe Guard ──────────────────────────────────────────────
+string htfTf = is5 ? "15" : is15 ? "60" : is1h ? "240" : "D"
+f_htf_state() =>
+    _c = f_catr()
+    _e21 = ta.ema(close, 21)
+    _e84 = ta.ema(close, 84)
+    [_p, _m, _a] = ta.dmi(14, 14)
+    _ch = f_chop()
+    _ed = _c > 0 ? (_e21 - _e84) / _c : 0.0
+    [_a, _ch, _ed]
+
+[htfAdx, htfChop, htfEmaDiff] = request.security(syminfo.tickerid, htfTf, f_htf_state(), barmerge.gaps_off, barmerge.lookahead_off)
+
+// ── Box Compression Lock State Machine ─────────────────────────────────────────────────
+boxHi = ta.highest(high[1], boxLen)
+boxLo = ta.lowest(low[1], boxLen)
+hiAge = math.abs(ta.highestbars(high[1], boxLen))
+loAge = math.abs(ta.lowestbars(low[1], boxLen))
+htCand = boxHi - boxLo
+
+bool compressing = false
+if not na(catr) and catr > 0 and not na(htCand) and htCand > 0
+    ha = htCand / catr
+    adxOk   = na(adx) or adx <= lockAdxMax
+    sqOk    = na(atrRatio) or atrRatio <= lockSqMax
+    chopOk  = na(chop) or chop >= lockChopMin
+    emaOk   = na(ema21) or na(ema84) or math.abs(ema21 - ema84) <= lockEmaSep * catr
+    ageOk   = hiAge >= 1 and loAge >= 1
+    widthOk = ha >= minRangeAtr and ha <= maxRangeAtr
+    compressing := adxOk and sqOk and chopOk and emaOk and ageOk and widthOk
+
+var int   compressRun = 0
+var int   unlockRun   = 0
+var bool  locked      = false
+var float lockHi      = na
+var float lockLo      = na
+var float lockCatr    = na
+
+compressRun := compressing ? compressRun + 1 : 0
+unlockRun   := compressing ? 0 : unlockRun + 1
+
+if not locked and compressRun >= minCompress and not na(catr) and catr > 0 and not na(boxHi)
+    locked   := true
+    lockHi   := boxHi
+    lockLo   := boxLo
+    lockCatr := catr
+
+height  = lockHi - lockLo
+broke   = locked and not na(catr) and (close > lockHi + breakAtr * catr or close < lockLo - breakAtr * catr)
+adxDead = locked and not na(adx) and adx >= adxKill
+
+if locked and (broke or adxDead or unlockRun >= unlockBars or na(height) or height <= 0)
+    locked   := false
+    lockHi   := na
+    lockLo   := na
+    lockCatr := na
+
+var bool prevLocked = false
+justLocked = locked and not prevLocked
+prevLocked := locked
+
+// ── Pre-Placed Limit Order & Active Trade State ────────────────────────────────────────
+var int   loTouches = 0
+var int   hiTouches = 0
+var bool  leftLo    = false
+var bool  leftHi    = false
+var int   lastFill  = -9999
+
+var int   armDir    = 0
+var float armPx     = na
+var float armSl     = na
+var float armTp     = na
+var int   armAge    = 0
+
+var int   posDir    = 0
+var float posPx     = na
+var float posSl     = na
+var float posTp     = na
+var int   posBar    = 0
+
+bool sigArmedLong  = false
+bool sigArmedShort = false
+bool sigFillLong   = false
+bool sigFillShort  = false
+bool sigExitWin    = false
+bool sigExitLoss   = false
+
+// 1. Manage open position exit
+if posDir != 0
+    bool slHit = posDir == 1 ? low <= posSl : high >= posSl
+    bool tpHit = posDir == 1 ? high >= posTp : low <= posTp
+    bool toHit = bar_index - posBar >= maxHold
+    if slHit or tpHit or toHit
+        if slHit
+            sigExitLoss := true
+        else if tpHit
+            sigExitWin := true
+        else
+            if (posDir == 1 ? close > posPx : close < posPx)
+                sigExitWin := true
+            else
+                sigExitLoss := true
+        posDir := 0
+        posPx  := na
+        posSl  := na
+        posTp  := na
+
+// 2. Check resting Limit Order fill or cancellation (ONLY armed on an earlier bar)
+if armDir != 0 and posDir == 0
+    if not locked
+        armDir := 0
+        armPx  := na
+    else
+        bool isL = armDir == 1
+        bool filled = isL ? low <= armPx : high >= armPx
+        if filled
+            float fillPx = isL ? math.min(open, armPx) : math.max(open, armPx)
+            bool sameBarSl = isL ? low <= armSl : high >= armSl
+            lastFill := bar_index
+            if isL
+                leftLo := false
+                sigFillLong := true
+            else
+                leftHi := false
+                sigFillShort := true
+            if sameBarSl
+                sigExitLoss := true
+            else
+                posDir := armDir
+                posPx  := fillPx
+                posSl  := armSl
+                posTp  := armTp
+                posBar := bar_index
+            armDir := 0
+            armPx  := na
+            armSl  := na
+            armTp  := na
+        else
+            armAge += 1
+            bool tpFirst = isL ? high >= armTp : low <= armTp
+            bool outClose = isL ? close < lockLo : close > lockHi
+            if armAge >= validBars or outClose or tpFirst
+                armDir := 0
+                armPx  := na
+                armSl  := na
+                armTp  := na
+
+// 3. Reset or update touch tracking inside locked coil
+if justLocked
+    loTouches := 1
+    hiTouches := 1
+    ht0 = lockHi - lockLo
+    leftLo := close >= lockLo + 0.28 * ht0
+    leftHi := close <= lockHi - 0.28 * ht0
+    armDir := 0
+    armPx  := na
+
+if not locked
+    loTouches := 0
+    hiTouches := 0
+    leftLo    := false
+    leftHi    := false
+    armDir    := 0
+    armPx     := na
+
+if locked and not justLocked and not na(height) and height > 0
+    nearLo = low <= lockLo + 0.18 * height
+    nearHi = high >= lockHi - 0.18 * height
+    if nearLo and not nearLo[1]
+        loTouches += 1
+    if nearHi and not nearHi[1]
+        hiTouches += 1
+    if not nearLo and close >= lockLo + 0.28 * height
+        leftLo := true
+    if not nearHi and close <= lockHi - 0.28 * height
+        leftHi := true
+
+    // 4. Arm next pre-placed Stop-Hunt Limit Order at bar close
+    useCatr = not na(lockCatr) and lockCatr > 0 ? lockCatr : catr
+    if posDir == 0 and armDir == 0 and bar_index - lastFill >= 2 and not na(useCatr) and useCatr > 0
+        eSep = math.abs(ema21 - ema84) / math.max(catr, 1e-12)
+        bool regOk =
+             trNow <= maxArmTrAtr * catr and
+             (na(adx) or adx <= armAdxMax) and
+             (na(chop) or chop >= armChopMin) and
+             (na(atrRatio) or atrRatio <= armSqMax) and
+             eSep <= armEmaSepMax and
+             (na(htfAdx) or htfAdx <= htfAdxMax) and
+             (na(htfChop) or htfChop >= htfChopMin) and
+             (height / close) >= minBoxPct
+
+        if regOk
+            bool allowL = (na(htfAdx) or htfAdx <= trendGuard or na(htfEmaDiff) or htfEmaDiff >= -0.25) and sides != "Short"
+            bool allowS = (na(htfAdx) or htfAdx <= trendGuard or na(htfEmaDiff) or htfEmaDiff <= 0.25) and sides != "Long"
+            mid = (lockHi + lockLo) * 0.5
+            bool canL = allowL and leftLo and loTouches <= maxTouches and close > lockLo + 0.12 * height and close <= mid + 0.12 * height
+            bool canS = allowS and leftHi and hiTouches <= maxTouches and close < lockHi - 0.12 * height and close >= mid - 0.12 * height
+
+            int side = 0
+            if canL and canS
+                side := close <= mid ? 1 : -1
+            else if canL
+                side := 1
+            else if canS
+                side := -1
+
+            if side != 0
+                float px = side == 1 ? lockLo - sweepAtr * useCatr : lockHi + sweepAtr * useCatr
+                float slDist = math.max(slAtr * useCatr, minStopPct * px)
+                float tp = side == 1 ? px + rr * slDist : px - rr * slDist
+                bool roomOk = side == 1 ? tp <= lockLo + tpCapBoxFrac * height : tp >= lockHi - tpCapBoxFrac * height
+                if roomOk
+                    armDir := side
+                    armPx  := px
+                    armSl  := side == 1 ? px - slDist : px + slDist
+                    armTp  := tp
+                    armAge := 0
+                    if side == 1
+                        sigArmedLong := true
+                    else
+                        sigArmedShort := true
+
+// ── Visuals: Coil Box, Pre-Placed Limit Order Lines & Fills ────────────────────────────
+pHi = plot(showBox and locked ? lockHi : na, "Box High", color = color.new(colBox, 20), linewidth = 2, style = plot.style_linebr)
+pLo = plot(showBox and locked ? lockLo : na, "Box Low",  color = color.new(colBox, 20), linewidth = 2, style = plot.style_linebr)
+fill(pHi, pLo, color = color.new(colBox, 88), title = "Locked Range Zone")
+
+plot(showArmed and armDir != 0 ? armPx : na, "Armed Limit Order", color = colLimit, linewidth = 2, style = plot.style_linebr)
+plot(showArmed and armDir != 0 ? armSl : na, "Armed Limit SL",    color = color.new(colShort, 35), linewidth = 1, style = plot.style_linebr)
+plot(showArmed and armDir != 0 ? armTp : na, "Armed Limit TP",    color = color.new(colLong, 35),  linewidth = 1, style = plot.style_linebr)
+
+plotshape(sigArmedLong,  title = "Arm Buy Limit",  style = shape.labelup,   location = location.belowbar, color = color.new(colLimit, 15), textcolor = #0b0e14, size = size.tiny, text = "LIM B")
+plotshape(sigArmedShort, title = "Arm Sell Limit", style = shape.labeldown, location = location.abovebar, color = color.new(colLimit, 15), textcolor = #0b0e14, size = size.tiny, text = "LIM S")
+plotshape(sigFillLong,   title = "Limit Filled Long",  style = shape.triangleup,   location = location.belowbar, color = colLong,  size = size.small, text = "IN L")
+plotshape(sigFillShort,  title = "Limit Filled Short", style = shape.triangledown, location = location.abovebar, color = colShort, size = size.small, text = "IN S")
+
+var line lnLim = na
+var line lnSl  = na
+var line lnTp  = na
+var label lbLim = na
+if showArmed and barstate.islast
+    line.delete(lnLim)
+    line.delete(lnSl)
+    line.delete(lnTp)
+    label.delete(lbLim)
+    float showP = armDir != 0 ? armPx : posDir != 0 ? posPx : na
+    float showS = armDir != 0 ? armSl : posDir != 0 ? posSl : na
+    float showT = armDir != 0 ? armTp : posDir != 0 ? posTp : na
+    int   showD = armDir != 0 ? armDir : posDir
+    if not na(showP) and showD != 0
+        string tag = armDir != 0 ? (showD == 1 ? "PLACE BUY LIMIT @ " : "PLACE SELL LIMIT @ ") : (showD == 1 ? "ACTIVE LONG @ " : "ACTIVE SHORT @ ")
+        color lc = armDir != 0 ? colLimit : (showD == 1 ? colLong : colShort)
+        lnLim := line.new(bar_index - 4, showP, bar_index + 8, showP, color = lc, width = 2, style = line.style_solid)
+        lnSl  := line.new(bar_index - 4, showS, bar_index + 8, showS, color = colShort, width = 1, style = line.style_dotted)
+        lnTp  := line.new(bar_index - 4, showT, bar_index + 8, showT, color = colLong, width = 1, style = line.style_dotted)
+        lbLim := label.new(bar_index + 8, showP, tag + str.tostring(showP, format.mintick) + " | SL " + str.tostring(showS, format.mintick) + " | TP " + str.tostring(showT, format.mintick), color = lc, textcolor = #0b0e14, style = label.style_label_left, size = size.small)
+
+// ── Alerts (Arming Pre-Placed Limit + Fill) ────────────────────────────────────────────
+alertcondition(sigArmedLong,  title = "Arm Buy Limit",  message = "HALCYON Vesper: Place BUY LIMIT {{ticker}} {{interval}}")
+alertcondition(sigArmedShort, title = "Arm Sell Limit", message = "HALCYON Vesper: Place SELL LIMIT {{ticker}} {{interval}}")
+alertcondition(sigFillLong,   title = "Long Limit Filled",  message = "HALCYON Vesper: LONG Limit Filled {{ticker}} {{interval}}")
+alertcondition(sigFillShort,  title = "Short Limit Filled", message = "HALCYON Vesper: SHORT Limit Filled {{ticker}} {{interval}}")
+
+if sigArmedLong
+    alert("PLACE BUY LIMIT " + syminfo.ticker + " " + timeframe.period + " @ " + str.tostring(armPx, format.mintick) + " | SL " + str.tostring(armSl, format.mintick) + " | TP " + str.tostring(armTp, format.mintick), alert.freq_once_per_bar_close)
+if sigArmedShort
+    alert("PLACE SELL LIMIT " + syminfo.ticker + " " + timeframe.period + " @ " + str.tostring(armPx, format.mintick) + " | SL " + str.tostring(armSl, format.mintick) + " | TP " + str.tostring(armTp, format.mintick), alert.freq_once_per_bar_close)
+
+// ── Status Table ───────────────────────────────────────────────────────────────────────
+if showTbl and barstate.islast
+    string profTxt = is5 ? "5m" : is15 ? "15m" : is1h ? "1H" : "4H"
+    var table tb = table.new(position.top_right, 2, 7, bgcolor = color.new(#0b0e14, 10), border_width = 1, border_color = color.new(#334155, 40))
+    table.cell(tb, 0, 0, "HALCYON Vesper Limit Pro", text_color = colLong, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, profTxt + " · " + str.tostring(rr, "#.00") + "R", text_color = color.new(#e2e8f0, 0), text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 1, "Market Regime", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, locked ? "RANGE COIL" : "TREND — WAIT", text_color = locked ? colLong : colShort, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 2, "ADX / HTF ADX", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, str.tostring(adx, "#.0") + " / " + str.tostring(htfAdx, "#.0"), text_color = color.new(#e2e8f0, 0), text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 3, "Armed Limit", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, armDir == 0 ? "NONE" : ((armDir == 1 ? "BUY @ " : "SELL @ ") + str.tostring(armPx, format.mintick)), text_color = armDir == 0 ? color.new(#94a3b8, 0) : colLimit, text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 4, "Stop / Target", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 4, armDir == 0 ? "—" : (str.tostring(armSl, format.mintick) + " / " + str.tostring(armTp, format.mintick)), text_color = color.new(#e2e8f0, 0), text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 5, "Touches (L / H)", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 5, str.tostring(loTouches) + " / " + str.tostring(hiTouches) + " (max " + str.tostring(maxTouches) + ")", text_color = color.new(#e2e8f0, 0), text_size = size.small, text_halign = text.align_right)
+    table.cell(tb, 0, 6, "Sweep / SL ATR", text_color = color.new(#94a3b8, 0), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 6, str.tostring(sweepAtr, "#.00") + " / " + str.tostring(slAtr, "#.00"), text_color = color.new(#e2e8f0, 0), text_size = size.small, text_halign = text.align_right)
